@@ -771,6 +771,91 @@ TEST_CASE("Kitty Unicode placeholders draw image tiles without glyphs") {
     CHECK(center(4, 3) == 0xFF111111u);
 }
 
+TEST_CASE("Placeholder scale cache is reused across dirty frames") {
+    FontEngine fonts;
+    TerminalEngine engine(7, 5);
+    engine.set_cursor_visible(false);
+    auto& grid = engine.grid();
+
+    REQUIRE(engine.kitty_graphics().process_apc_sequence(
+                "Ga=T,U=1,i=21,c=4,r=3,f=32,s=2,v=3;"
+                "/wAA//8AAP//AAD//wAA//8AAP//AAD/", 0, 0).find("OK") != std::string::npos);
+
+    auto place_cell = [&](int gx, int gy, int img_row, int img_col) {
+        Cell cell;
+        cell.codepoint = 0x10EEEE;
+        cell.fg = Color::make_indexed(21);
+        const std::vector<char32_t> marks{
+            kPlaceholderDiacritics[static_cast<size_t>(img_row)],
+            kPlaceholderDiacritics[static_cast<size_t>(img_col)]};
+        const auto extra_idx = grid.store_combining_codepoints(marks);
+        grid.set_cell_with_extra(gx, gy, cell, CellExtra{.combining_idx = extra_idx});
+    };
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 4; ++c)
+            place_cell(1 + c, 1 + r, r, c);
+
+    const int cw = fonts.metrics().cell_width, ch = fonts.metrics().cell_height;
+    gritty::util::PixmanImage target(pixman_image_create_bits(PIXMAN_a8r8g8b8, 7 * cw, 5 * ch, nullptr, 0));
+    CpuRenderer renderer(fonts);
+    renderer.render(engine, target.get(), nullptr, true);
+    const size_t first_scales = renderer.stats().placeholder_scales;
+    REQUIRE(first_scales == 1);
+
+    // A cursor blink/status update dirties one placeholder row. The image must
+    // be resampled once, then reused from the renderer cache.
+    grid.reset_damage();
+    grid.row(1).mark_all_dirty(grid.cols());
+    renderer.render(engine, target.get(), nullptr, false);
+    CHECK(renderer.stats().placeholder_scales == first_scales);
+    CHECK(renderer.stats().placeholder_cache_hits >= 1);
+}
+
+TEST_CASE("p=0 placeholder group selects the virtual placement matching its visible bbox") {
+    FontEngine fonts;
+    TerminalEngine engine(6, 5);
+    engine.set_cursor_visible(false);
+    auto& grid = engine.grid();
+
+    // One 4x4 red image with two virtual placements: p=1 is 2x2 and p=2 is 4x4.
+    REQUIRE(engine.kitty_graphics().process_apc_sequence(
+                "Ga=T,U=1,i=31,p=1,c=2,r=2,f=32,s=4,v=8;"
+                "/wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP8=",
+                0, 0).find("OK") != std::string::npos);
+    REQUIRE(engine.kitty_graphics().process_apc_sequence(
+                "Ga=p,U=1,i=31,p=2,c=4,r=4;", 0, 0).find("OK") != std::string::npos);
+    const auto* first_vp = engine.kitty_graphics().find_virtual_placement(31, 0);
+    REQUIRE(first_vp != nullptr);
+    CHECK(first_vp->placement_id == 1);
+
+    // 3x3 placeholders without SGR 58 (placement_id == 0), as nvim emits in tmux.
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            Cell cell;
+            cell.codepoint = 0x10EEEE;
+            cell.fg = Color::make_indexed(31);
+            const std::vector<char32_t> marks{
+                kPlaceholderDiacritics[static_cast<size_t>(r)],
+                kPlaceholderDiacritics[static_cast<size_t>(c)]};
+            const auto extra_idx = grid.store_combining_codepoints(marks);
+            grid.set_cell_with_extra(1 + c, 1 + r, cell, CellExtra{.combining_idx = extra_idx});
+        }
+    }
+
+    const int cw = fonts.metrics().cell_width, ch = fonts.metrics().cell_height;
+    gritty::util::PixmanImage target(pixman_image_create_bits(PIXMAN_a8r8g8b8, 6 * cw, 5 * ch, nullptr, 0));
+    CpuRenderer renderer(fonts);
+    renderer.render(engine, target.get(), nullptr, true);
+
+    const int stride = target.stride() / 4;
+    auto center = [&](int x, int y) { return target.data()[(y * ch + ch / 2) * stride + x * cw + cw / 2]; };
+    // The tight p=1 placement would end before cell (3,3); the bbox selector
+    // must use p=2 so the third row/column still has image ink.
+    CHECK(center(1, 1) == 0xFFFF0000u);
+    CHECK(center(3, 3) == 0xFFFF0000u);
+    CHECK(center(4, 3) == 0xFF111111u); // Not a placeholder cell.
+}
+
 TEST_CASE("FontEngine LCD Subpixel antialiasing") {
     std::string font_path = find_test_font();
     if (font_path.empty()) {

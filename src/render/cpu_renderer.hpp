@@ -58,6 +58,8 @@ public:
         size_t scroll_repaints{0}; // Sparse destinations: repainting was cheaper.
         long long scrolled_rows{0};
         size_t full_redraws{0};
+        size_t placeholder_cache_hits{0};
+        size_t placeholder_scales{0}; // Placeholder tiles resampled into the cache.
     };
     [[nodiscard]] const RenderStats& stats() const noexcept { return stats_; }
 
@@ -152,7 +154,8 @@ private:
         const pixman_region32_t* clip,
         util::PixmanRegion* damage_out,
         int src_x = 0, int src_y = 0, int src_w = 0, int src_h = 0,
-        const core::PlacedImage* placed = nullptr
+        const core::PlacedImage* placed = nullptr,
+        uint32_t cache_image_id = 0, uint64_t cache_serial = 0
     );
 
     void draw_images(
@@ -239,7 +242,37 @@ private:
         bool active{true};
         uint32_t image_id{0}, placement_id{0};
         int origin_col{0}, origin_row{0}; // Constant grid_col - img_col, grid_row - img_row for the component.
+        int max_image_col{0}, max_image_row{0}; // Inclusive visible image coordinates.
     };
+    struct PlaceholderScaleEntry {
+        util::PixmanImage image;
+        uint32_t image_id{0};
+        uint64_t serial{0};
+        int src_x{0}, src_y{0}, src_w{0}, src_h{0};
+        int dst_w{0}, dst_h{0};
+        size_t bytes{0};
+        uint64_t tick{0};
+
+        [[nodiscard]] bool matches(uint32_t id, uint64_t img_serial,
+            int sx, int sy, int sw, int sh, int dw, int dh) const noexcept {
+            return image_id == id && serial == img_serial &&
+                src_x == sx && src_y == sy && src_w == sw && src_h == sh &&
+                dst_w == dw && dst_h == dh;
+        }
+    };
+    [[nodiscard]] PlaceholderScaleEntry* find_placeholder_scale(
+        uint32_t image_id, uint64_t serial,
+        int src_x, int src_y, int src_w, int src_h, int dst_w, int dst_h);
+    [[nodiscard]] pixman_image_t* store_placeholder_scale(
+        uint32_t image_id, uint64_t serial,
+        int src_x, int src_y, int src_w, int src_h, int dst_w, int dst_h,
+        util::PixmanImage image);
+    void evict_placeholder_scales();
+    std::vector<PlaceholderScaleEntry> placeholder_scale_cache_;
+    size_t placeholder_scale_cache_bytes_{0};
+    uint64_t placeholder_scale_cache_tick_{0};
+    static constexpr size_t kPlaceholderScaleCacheEntries = 16;
+    static constexpr size_t kPlaceholderScaleCacheBytes = size_t{32} << 20;
     std::vector<PlaceholderCell> placeholder_cells_;
     std::vector<PlaceholderGroup> placeholder_groups_;
     std::vector<int> placeholder_parent_;

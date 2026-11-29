@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <iterator>
 #include <limits>
 
 namespace gritty::render {
@@ -746,6 +747,57 @@ void CpuRenderer::flush_glyph_batch(pixman_image_t* target) {
     glyph_batch_.clear();
 }
 
+CpuRenderer::PlaceholderScaleEntry* CpuRenderer::find_placeholder_scale(
+    uint32_t image_id, uint64_t serial,
+    int src_x, int src_y, int src_w, int src_h, int dst_w, int dst_h
+) {
+    for (auto& entry : placeholder_scale_cache_) {
+        if (!entry.matches(image_id, serial, src_x, src_y, src_w, src_h, dst_w, dst_h)) continue;
+        entry.tick = ++placeholder_scale_cache_tick_;
+        return &entry;
+    }
+    return nullptr;
+}
+
+void CpuRenderer::evict_placeholder_scales() {
+    while (placeholder_scale_cache_.size() > kPlaceholderScaleCacheEntries ||
+           (placeholder_scale_cache_bytes_ > kPlaceholderScaleCacheBytes &&
+            placeholder_scale_cache_.size() > 1)) {
+        auto oldest = placeholder_scale_cache_.begin();
+        for (auto it = std::next(placeholder_scale_cache_.begin());
+             it != placeholder_scale_cache_.end(); ++it) {
+            if (it->tick < oldest->tick) oldest = it;
+        }
+        placeholder_scale_cache_bytes_ -= oldest->bytes;
+        placeholder_scale_cache_.erase(oldest);
+    }
+}
+
+pixman_image_t* CpuRenderer::store_placeholder_scale(
+    uint32_t image_id, uint64_t serial,
+    int src_x, int src_y, int src_w, int src_h, int dst_w, int dst_h,
+    util::PixmanImage image
+) {
+    if (!image.valid()) return nullptr;
+    PlaceholderScaleEntry entry{
+        .image = std::move(image),
+        .image_id = image_id,
+        .serial = serial,
+        .src_x = src_x, .src_y = src_y, .src_w = src_w, .src_h = src_h,
+        .dst_w = dst_w, .dst_h = dst_h,
+        .tick = ++placeholder_scale_cache_tick_,
+    };
+    entry.bytes = static_cast<size_t>(entry.image.height()) * static_cast<size_t>(entry.image.stride());
+    placeholder_scale_cache_bytes_ += entry.bytes;
+    placeholder_scale_cache_.push_back(std::move(entry));
+    evict_placeholder_scales();
+    for (auto& cached : placeholder_scale_cache_) {
+        if (cached.matches(image_id, serial, src_x, src_y, src_w, src_h, dst_w, dst_h))
+            return cached.image.get();
+    }
+    return nullptr;
+}
+
 void CpuRenderer::blit_image(
     pixman_image_t* target,
     pixman_image_t* source,
@@ -753,7 +805,8 @@ void CpuRenderer::blit_image(
     const pixman_region32_t* clip,
     util::PixmanRegion* damage_out,
     int src_x, int src_y, int src_w, int src_h,
-    const core::PlacedImage* placed
+    const core::PlacedImage* placed,
+    uint32_t cache_image_id, uint64_t cache_serial
 ) {
     if (!target || !source || dw <= 0 || dh <= 0) return;
     const int image_w = pixman_image_get_width(source);
@@ -783,15 +836,24 @@ void CpuRenderer::blit_image(
 
     pixman_image_t* draw_source = view;
     pixman_image_t* scaled = nullptr;
-    const bool cache_hit = placed && placed->cache_source == source &&
-        placed->cache_src_x == src_x && placed->cache_src_y == src_y &&
-        placed->cache_src_w == src_w && placed->cache_src_h == src_h &&
-        placed->cache_dst_w == dw && placed->cache_dst_h == dh &&
-        placed->scaled_cache.valid();
+    bool cache_hit = false;
     if (src_w != dw || src_h != dh) {
-        if (cache_hit) {
-            draw_source = placed->scaled_cache.get();
-        } else {
+        if (placed) {
+            cache_hit = placed->cache_source == source &&
+                placed->cache_src_x == src_x && placed->cache_src_y == src_y &&
+                placed->cache_src_w == src_w && placed->cache_src_h == src_h &&
+                placed->cache_dst_w == dw && placed->cache_dst_h == dh &&
+                placed->scaled_cache.valid();
+            if (cache_hit) draw_source = placed->scaled_cache.get();
+        } else if (cache_serial != 0) {
+            if (auto* entry = find_placeholder_scale(
+                    cache_image_id, cache_serial, src_x, src_y, src_w, src_h, dw, dh)) {
+                cache_hit = true;
+                draw_source = entry->image.get();
+                ++stats_.placeholder_cache_hits;
+            }
+        }
+        if (!cache_hit) {
             auto* scaled_image = pixman_image_create_bits(PIXMAN_a8r8g8b8, dw, dh, nullptr, 0);
             if (!scaled_image) { if (owns_view) pixman_image_unref(view); return; }
             scaled = scaled_image;
@@ -807,7 +869,6 @@ void CpuRenderer::blit_image(
             pixman_image_set_transform(view, nullptr);
             pixman_image_set_filter(view, PIXMAN_FILTER_NEAREST, nullptr, 0);
             pixman_image_set_repeat(view, PIXMAN_REPEAT_NONE);
-            draw_source = scaled;
             if (placed) {
                 placed->scaled_cache.reset(scaled);
                 scaled = nullptr; // Owned by placed->scaled_cache now.
@@ -816,6 +877,14 @@ void CpuRenderer::blit_image(
                 placed->cache_src_w = src_w; placed->cache_src_h = src_h;
                 placed->cache_dst_w = dw; placed->cache_dst_h = dh;
                 draw_source = placed->scaled_cache.get();
+            } else if (cache_serial != 0) {
+                ++stats_.placeholder_scales;
+                draw_source = store_placeholder_scale(cache_image_id, cache_serial,
+                    src_x, src_y, src_w, src_h, dw, dh, util::PixmanImage(scaled));
+                scaled = nullptr; // Owned by the renderer cache now.
+                if (!draw_source) { if (owns_view) pixman_image_unref(view); return; }
+            } else {
+                draw_source = scaled;
             }
         }
     }
@@ -855,9 +924,68 @@ void CpuRenderer::draw_placeholders(
     if (engine.kitty_graphics().virtual_placements().empty() || cell_w <= 0 || cell_h <= 0) return;
     if (clip && !pixman_region32_not_empty(const_cast<pixman_region32_t*>(clip))) return;
     const auto& grid = engine.grid();
+    const auto& virtuals = engine.kitty_graphics().virtual_placements();
     const int rows = grid.rows(), cols = grid.cols();
     const int target_w = pixman_image_get_width(target);
     const int target_h = pixman_image_get_height(target);
+
+    auto has_virtual_for = [&](uint32_t image_id) {
+        for (const auto& vp : virtuals) {
+            if (vp.image_id == image_id && ((vp.z_index < 0) == below_text)) return true;
+        }
+        return false;
+    };
+    // placement_id == 0 is the normal path inside tmux, where nvim cannot
+    // advertise SGR 58. Match the visible bbox to the placement that most
+    // likely produced it: exact size first, then a matching right edge (bottom
+    // clipped), then a matching bottom edge (right clipped), then the largest
+    // placement that still contains the visible span. A fully clipped group
+    // falls back to the first placement of the image, matching the old behavior.
+    auto select_virtual_for = [&](uint32_t image_id, int span_cols, int span_rows)
+        -> const core::KittyVirtualPlacement* {
+        const core::KittyVirtualPlacement* exact = nullptr;
+        const core::KittyVirtualPlacement* cols_exact = nullptr;
+        const core::KittyVirtualPlacement* rows_exact = nullptr;
+        const core::KittyVirtualPlacement* contained = nullptr;
+        const core::KittyVirtualPlacement* any = nullptr;
+        int cols_exact_rows = 0;
+        int rows_exact_cols = 0;
+        int64_t contained_area = 0;
+        for (const auto& vp : virtuals) {
+            if (vp.image_id != image_id || ((vp.z_index < 0) != below_text)) continue;
+            if (!any) any = &vp;
+            if (vp.cols <= 0 || vp.rows <= 0) continue;
+            if (vp.cols == span_cols && vp.rows == span_rows) {
+                exact = &vp;
+                break;
+            }
+            if (vp.cols == span_cols && vp.rows > span_rows) {
+                if (!cols_exact || vp.rows > cols_exact_rows) {
+                    cols_exact = &vp;
+                    cols_exact_rows = vp.rows;
+                }
+                continue;
+            }
+            if (vp.rows == span_rows && vp.cols > span_cols) {
+                if (!rows_exact || vp.cols > rows_exact_cols) {
+                    rows_exact = &vp;
+                    rows_exact_cols = vp.cols;
+                }
+                continue;
+            }
+            if (span_cols <= vp.cols && span_rows <= vp.rows) {
+                const int64_t area = static_cast<int64_t>(vp.cols) * vp.rows;
+                if (!contained || area > contained_area) {
+                    contained = &vp;
+                    contained_area = area;
+                }
+            }
+        }
+        if (exact) return exact;
+        if (cols_exact) return cols_exact;
+        if (rows_exact) return rows_exact;
+        return contained ? contained : any;
+    };
 
     placeholder_cells_.assign(static_cast<size_t>(rows) * cols, PlaceholderCell{});
     placeholder_groups_.clear();
@@ -878,8 +1006,16 @@ void CpuRenderer::draw_placeholders(
     };
     auto unite_roots = [&](int ra, int rb) {
         if (ra == rb) return ra;
+        const int ga = placeholder_group_of_[static_cast<size_t>(ra)];
+        const int gb = placeholder_group_of_[static_cast<size_t>(rb)];
+        if (ga >= 0 && gb >= 0 && ga != gb) {
+            auto& a = placeholder_groups_[static_cast<size_t>(ga)];
+            auto& b = placeholder_groups_[static_cast<size_t>(gb)];
+            a.max_image_col = std::max(a.max_image_col, b.max_image_col);
+            a.max_image_row = std::max(a.max_image_row, b.max_image_row);
+            b.active = false;
+        }
         placeholder_parent_[static_cast<size_t>(rb)] = ra;
-        placeholder_groups_[static_cast<size_t>(placeholder_group_of_[static_cast<size_t>(rb)])].active = false;
         return ra;
     };
     auto compatible = [](const PlaceholderCell& a, const PlaceholderCell& b, bool horizontal) {
@@ -944,9 +1080,16 @@ void CpuRenderer::draw_placeholders(
             image_id |= static_cast<uint32_t>(msb) << 24;
             previous = Previous{true, fg_value, underline_value, image_row, image_col, msb};
 
-            const auto* vp = engine.kitty_graphics().find_virtual_placement(image_id, placement_id);
-            if (!vp || (vp->z_index < 0) != below_text ||
-                !engine.kitty_graphics().get_image(image_id)) continue;
+            const auto* vp = placement_id != 0
+                ? engine.kitty_graphics().find_virtual_placement(image_id, placement_id)
+                : nullptr;
+            if (placement_id != 0) {
+                if (!vp || (vp->z_index < 0) != below_text ||
+                    !engine.kitty_graphics().get_image(image_id)) continue;
+            } else if (!has_virtual_for(image_id) ||
+                       !engine.kitty_graphics().get_image(image_id)) {
+                continue;
+            }
             PlaceholderCell current{true, image_id, placement_id, image_row, image_col};
             placeholder_cells_[at] = current;
 
@@ -965,9 +1108,16 @@ void CpuRenderer::draw_placeholders(
                 placeholder_parent_[at] = root;
                 placeholder_group_of_[at] = static_cast<int>(placeholder_groups_.size());
                 placeholder_groups_.push_back(PlaceholderGroup{
-                    true, image_id, placement_id, col - image_col, row - image_row});
+                    true, image_id, placement_id, col - image_col, row - image_row,
+                    image_col, image_row});
             } else {
                 placeholder_parent_[at] = root;
+            }
+            const int group_idx = placeholder_group_of_[static_cast<size_t>(root)];
+            if (group_idx >= 0) {
+                auto& group = placeholder_groups_[static_cast<size_t>(group_idx)];
+                group.max_image_col = std::max(group.max_image_col, image_col);
+                group.max_image_row = std::max(group.max_image_row, image_row);
             }
         }
     }
@@ -1000,8 +1150,11 @@ void CpuRenderer::draw_placeholders(
         const auto& group = placeholder_groups_[g];
         if (!group.active || placeholder_boxes_[g].empty()) continue;
         const auto* image = engine.kitty_graphics().get_image(group.image_id);
-        const auto* vp = engine.kitty_graphics().find_virtual_placement(group.image_id, group.placement_id);
-        if (!image || !image->image.valid() || !vp) continue;
+        const auto* vp = group.placement_id != 0
+            ? engine.kitty_graphics().find_virtual_placement(group.image_id, group.placement_id)
+            : select_virtual_for(group.image_id, group.max_image_col + 1, group.max_image_row + 1);
+        if (!image || !image->image.valid() || !vp ||
+            (vp->z_index < 0) != below_text) continue;
         const int image_w = image->image.width(), image_h = image->image.height();
         if (image_w <= 0 || image_h <= 0) continue;
         const int eff_x = std::clamp(vp->src_x, 0, std::max(0, image_w - 1));
@@ -1038,7 +1191,8 @@ void CpuRenderer::draw_placeholders(
         }
         if (pixman_region32_not_empty(&render_clip)) {
             blit_image(target, image->image.get(), origin_x, origin_y, draw_w, draw_h,
-                &render_clip, damage_out, vp->src_x, vp->src_y, vp->src_w, vp->src_h);
+                &render_clip, damage_out, vp->src_x, vp->src_y, vp->src_w, vp->src_h,
+                nullptr, image->id, image->serial);
         }
         pixman_region32_fini(&render_clip);
     }

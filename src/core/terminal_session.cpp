@@ -181,6 +181,9 @@ void TerminalSession::init_session() {
     engine_.kitty_graphics().set_delete_handler([this](uint32_t image_id) {
         engine_.remove_images_by_id(image_id);
     });
+    engine_.kitty_graphics().set_image_update_handler([this](uint32_t image_id, pixman_image_t* image) {
+        engine_.replace_image_bitmap(image_id, image);
+    });
     engine_.kitty_graphics().set_placement_delete_handler([this](const KittyPlacement& placement) {
         if (placement.uid != 0) engine_.remove_image_by_uid(placement.uid);
         else engine_.remove_images_by_placement(placement.image_id, placement.placement_id);

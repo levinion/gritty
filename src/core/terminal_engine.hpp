@@ -155,6 +155,8 @@ public:
     void remove_images_by_id(uint32_t image_id) noexcept;
     void remove_images_by_placement(uint32_t placement_id) noexcept;
     void remove_images_by_placement(uint32_t image_id, uint32_t placement_id) noexcept;
+    // Refresh direct placement bitmap references after a same-id retransmit.
+    void replace_image_bitmap(uint32_t image_id, pixman_image_t* image);
     void move_cursor_up(int count);
     void move_cursor_down(int count);
     void move_cursor_forward(int count);
@@ -373,7 +375,10 @@ private:
 
     std::array<std::vector<uint32_t>, 2> kitty_keyboard_stacks_;
     std::vector<PlacedImage> images_;
-    KittyGraphicsEngine kitty_graphics_{(size_t{32} << 20)}; // Bound image memory with a tmux-sized budget.
+    // Total cache budget and the larger per-image ceiling both live in the
+    // engine; a single 5K/8K image must not be rejected just because the cache
+    // currently holds other images.
+    KittyGraphicsEngine kitty_graphics_;
     std::vector<bool> tabs_;
     std::array<uint32_t, 256> palette_;
     std::array<uint32_t, 256> configured_palette_{kDefaultPalette};

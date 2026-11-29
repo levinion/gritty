@@ -162,8 +162,9 @@ bool path_is_under(const std::filesystem::path& path, const std::filesystem::pat
 }
 } // namespace
 
-KittyGraphicsEngine::KittyGraphicsEngine(size_t max_memory_bytes)
-    : max_memory_(max_memory_bytes) {}
+KittyGraphicsEngine::KittyGraphicsEngine(size_t max_memory_bytes, size_t max_image_bytes)
+    : max_memory_(max_memory_bytes),
+      max_image_bytes_(std::min(max_memory_bytes, max_image_bytes)) {}
 
 std::optional<util::PixmanImage> KittyGraphicsEngine::decode_image(
     std::span<const uint8_t> raw_data,
@@ -193,7 +194,7 @@ std::optional<util::PixmanImage> KittyGraphicsEngine::decode_image(
                 return std::nullopt;
             }
             const size_t have = chunk.size() - zs.avail_out;
-            if (decompressed.size() + have > max_memory_) {
+            if (decompressed.size() + have > max_image_bytes_) {
                 inflateEnd(&zs);
                 return std::nullopt;
             }
@@ -206,7 +207,7 @@ std::optional<util::PixmanImage> KittyGraphicsEngine::decode_image(
 
     if (format == KittyFormat::Png) {
         pixman_image_t* raw_img = decode_png_raw(
-            std::span<const uint8_t>(data_ptr, data_len), max_memory_);
+            std::span<const uint8_t>(data_ptr, data_len), max_image_bytes_);
         if (!raw_img) return std::nullopt;
         util::PixmanImage img(raw_img);
         premultiply_argb(img.data(), img.width() * img.height());
@@ -214,7 +215,7 @@ std::optional<util::PixmanImage> KittyGraphicsEngine::decode_image(
     }
 
     if (width <= 0 || height <= 0 || width > kMaxKittyImageDim || height > kMaxKittyImageDim ||
-        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4 > max_memory_) {
+        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4 > max_image_bytes_) {
         return std::nullopt;
     }
 
@@ -527,8 +528,8 @@ bool KittyGraphicsEngine::handle_delete(
         for (const auto& [id, _] : images_) ids.push_back(id);
         clear_placements();
         for (const auto id : ids) delete_image(id);
-    } else { // d=a: all visible placements, keep image cache.
-        clear_placements();
+    } else { // d=a: all visible real placements, keep image cache and virtual placements.
+        clear_placements_for_screen(active_alt_screen_);
     }
     return true;
 }
@@ -540,7 +541,7 @@ bool KittyGraphicsEngine::load_source(
     util::MappedBuffer& mapping,
     std::span<const uint8_t>& source
 ) const {
-    auto decoded_opt = util::decode_base64(payload, util::Base64Mode::Relaxed, max_memory_);
+    auto decoded_opt = util::decode_base64(payload, util::Base64Mode::Relaxed, max_image_bytes_);
     if (!decoded_opt) return false;
     decoded = std::move(*decoded_opt);
 
@@ -580,7 +581,7 @@ bool KittyGraphicsEngine::load_source(
         const size_t slice_len = request.file_size > 0
             ? std::min(avail, static_cast<size_t>(request.file_size))
             : avail;
-        if (slice_len > 0 && slice_len <= max_memory_) {
+        if (slice_len > 0 && slice_len <= max_image_bytes_) {
             const long raw_page = ::sysconf(_SC_PAGESIZE);
             const off_t page_sz = raw_page > 0 ? static_cast<off_t>(raw_page) : 4096;
             const off_t aligned = (static_cast<off_t>(request.file_offset) / page_sz) * page_sz;
@@ -596,29 +597,71 @@ bool KittyGraphicsEngine::load_source(
     return loaded && !source.empty();
 }
 
+bool KittyGraphicsEngine::image_is_referenced(uint32_t image_id) const noexcept {
+    return std::any_of(placements_.begin(), placements_.end(),
+               [image_id](const KittyPlacement& p) { return p.image_id == image_id; }) ||
+           std::any_of(virtual_placements_.begin(), virtual_placements_.end(),
+               [image_id](const KittyVirtualPlacement& vp) { return vp.image_id == image_id; });
+}
+
 bool KittyGraphicsEngine::store_image(const KittyRequest& request, std::span<const uint8_t> source) {
     auto img_opt = decode_image(source, request.format, request.width, request.height,
                                 request.compressed);
     if (!img_opt) return false;
 
     const size_t bytes = static_cast<size_t>(img_opt->height()) * static_cast<size_t>(img_opt->stride());
-    if (bytes > max_memory_) return false;
+    if (bytes > max_image_bytes_) return false;
     if (auto existing = images_.find(request.image_id); existing != images_.end()) {
         image_lru_.erase(existing->second.lru_it);
         current_memory_ -= existing->second.byte_size;
         images_.erase(existing);
     }
-    while (current_memory_ + bytes > max_memory_ && !image_lru_.empty()) {
-        delete_image(image_lru_.front());
+
+    // Prefer evicting images that are no longer referenced by a real or
+    // virtual placement. This keeps placeholders visible while a new image is
+    // transmitted. If every image is on screen, allow a bounded soft overcommit
+    // and only then fall back to evicting the oldest referenced bitmap.
+    auto evict_oldest = [&](bool only_unreferenced) {
+        uint32_t victim = 0;
+        bool found = false;
+        for (const uint32_t id : image_lru_) {
+            if (only_unreferenced && image_is_referenced(id)) continue;
+            victim = id;
+            found = true;
+            break;
+        }
+        if (!found) return false;
+        delete_image(victim);
+        return true;
+    };
+    while (current_memory_ + bytes > max_memory_ && evict_oldest(true)) {}
+    if (current_memory_ + bytes > max_memory_) {
+        const size_t hard_limit = max_memory_ > std::numeric_limits<size_t>::max() / 2
+            ? max_memory_ : max_memory_ * 2;
+        while (current_memory_ + bytes > hard_limit && evict_oldest(false)) {}
+        if (current_memory_ + bytes > hard_limit) return false;
     }
+
+    const uint64_t serial = next_image_serial_++;
     image_lru_.push_back(request.image_id);
-    images_.emplace(request.image_id, KittyImage{
+    auto [stored, inserted] = images_.emplace(request.image_id, KittyImage{
         .id = request.image_id,
+        .serial = serial,
         .image = std::move(*img_opt),
         .byte_size = bytes,
         .lru_it = std::prev(image_lru_.end()),
     });
+    (void)inserted;
     current_memory_ += bytes;
+
+    // A same-id retransmit can change the pixels behind an existing virtual
+    // placement without going through the U=1 branch below. Dirty it here; a
+    // U=1 request will notify again after updating its placement metadata.
+    const bool has_virtual = std::any_of(virtual_placements_.begin(), virtual_placements_.end(),
+        [&](const KittyVirtualPlacement& vp) { return vp.image_id == request.image_id; });
+    if (has_virtual && request.unicode_placeholder != 1 && virtual_placement_change_handler_)
+        virtual_placement_change_handler_();
+    if (image_update_handler_) image_update_handler_(request.image_id, stored->second.image.get());
     return true;
 }
 
@@ -659,7 +702,7 @@ std::string KittyGraphicsEngine::process_apc_sequence(
         return response + ";OK\x1b\\";
     }
 
-    const size_t max_b64 = ((max_memory_ + 2) / 3) * 4 + 4096;
+    const size_t max_b64 = ((max_image_bytes_ + 2) / 3) * 4 + 4096;
     if (request.more_data == 1) {
         const size_t current_len = pending_chunk_.in_progress ? pending_chunk_.buffer.size() : 0;
         if (current_len + data_part.size() > max_b64) {

@@ -873,6 +873,24 @@ void TerminalEngine::remove_images_by_placement(uint32_t image_id, uint32_t plac
     });
 }
 
+void TerminalEngine::replace_image_bitmap(uint32_t image_id, pixman_image_t* image) {
+    if (!image) return;
+    bool found = false;
+    for (auto& placed : images_) {
+        if (placed.image_id != image_id) continue;
+        placed.image.reset(pixman_image_ref(image));
+        placed.scaled_cache.reset();
+        placed.cache_source = nullptr;
+        found = true;
+    }
+    if (found) {
+        // The placement may belong to either screen; invalidate both so the
+        // updated bitmap is visible after a screen switch as well.
+        primary_grid_.mark_all_dirty();
+        alt_grid_.mark_all_dirty();
+    }
+}
+
 void TerminalEngine::scroll_images(int top, int bottom, int rows) noexcept {
     if (images_.empty() || rows == 0) return;
     // Images overlapping the scrolled region move with it and disappear once

@@ -24,6 +24,41 @@ std::string base64_encode(std::string_view in) {
     if (bits) out.push_back(table[(acc << (6 - bits)) & 63]);
     return out;
 }
+
+std::string encode_solid_png(int width, int height, uint32_t argb) {
+    std::string out;
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!png) return {};
+    png_infop info = png_create_info_struct(png);
+    if (!info) {
+        png_destroy_write_struct(&png, nullptr);
+        return {};
+    }
+    png_set_write_fn(png, &out,
+        [](png_structp p, png_bytep data, png_size_t len) {
+            static_cast<std::string*>(png_get_io_ptr(p))->append(
+                reinterpret_cast<const char*>(data), len);
+        },
+        [](png_structp) {});
+    png_set_IHDR(png, info, width, height, 8, PNG_COLOR_TYPE_RGBA,
+                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(png, info);
+    std::vector<uint8_t> row(static_cast<size_t>(width) * 4);
+    const uint8_t r = static_cast<uint8_t>((argb >> 16) & 0xff);
+    const uint8_t g = static_cast<uint8_t>((argb >> 8) & 0xff);
+    const uint8_t b = static_cast<uint8_t>(argb & 0xff);
+    const uint8_t a = static_cast<uint8_t>((argb >> 24) & 0xff);
+    for (int x = 0; x < width; ++x) {
+        row[static_cast<size_t>(x) * 4 + 0] = r;
+        row[static_cast<size_t>(x) * 4 + 1] = g;
+        row[static_cast<size_t>(x) * 4 + 2] = b;
+        row[static_cast<size_t>(x) * 4 + 3] = a;
+    }
+    for (int y = 0; y < height; ++y) png_write_row(png, row.data());
+    png_write_end(png, nullptr);
+    png_destroy_write_struct(&png, &info);
+    return out;
+}
 }
 
 TEST_CASE("KittyGraphicsEngine query and delete actions") {
@@ -271,21 +306,143 @@ TEST_CASE("Kitty graphics bounds oversized dimensions/chunks, replaces same id a
     KittyGraphicsEngine engine(8);
     std::vector<uint32_t> deleted_ids;
     engine.set_delete_handler([&](uint32_t id) { deleted_ids.push_back(id); });
-    REQUIRE(engine.process_apc_sequence("Ga=T,i=10,f=32,s=1,v=1;/wAA/w==", 0, 0).find("OK") != std::string::npos);
+    REQUIRE(engine.process_apc_sequence("Ga=t,i=10,f=32,s=1,v=1;/wAA/w==", 0, 0).find("OK") != std::string::npos);
     REQUIRE(engine.get_image(10) != nullptr);
     CHECK(engine.get_image(10)->image.data()[0] == 0xFFFF0000u);
-    REQUIRE(engine.process_apc_sequence("Ga=T,i=10,f=32,s=1,v=1;AP8A/w==", 0, 0).find("OK") != std::string::npos);
+    REQUIRE(engine.process_apc_sequence("Ga=t,i=10,f=32,s=1,v=1;AP8A/w==", 0, 0).find("OK") != std::string::npos);
     REQUIRE(engine.get_image(10) != nullptr);
     CHECK(engine.get_image(10)->image.data()[0] == 0xFF00FF00u);
 
     // LRU eviction deletes oldest image and notifies delete_handler_.
-    REQUIRE(engine.process_apc_sequence("Ga=T,i=11,f=32,s=1,v=1;/wAA/w==", 0, 0).find("OK") != std::string::npos);
-    REQUIRE(engine.process_apc_sequence("Ga=T,i=12,f=32,s=1,v=1;/wAA/w==", 0, 0).find("OK") != std::string::npos);
+    REQUIRE(engine.process_apc_sequence("Ga=t,i=11,f=32,s=1,v=1;/wAA/w==", 0, 0).find("OK") != std::string::npos);
+    REQUIRE(engine.process_apc_sequence("Ga=t,i=12,f=32,s=1,v=1;/wAA/w==", 0, 0).find("OK") != std::string::npos);
     CHECK(engine.get_image(10) == nullptr);
     CHECK(engine.get_image(11) != nullptr);
     CHECK(engine.get_image(12) != nullptr);
     REQUIRE(deleted_ids.size() == 1);
     CHECK(deleted_ids[0] == 10);
+}
+
+TEST_CASE("Kitty large PNG is limited per image, not by the 32 MiB cache of old") {
+    const auto dir = std::filesystem::temp_directory_path() / "gritty-kitty-large-png";
+    std::filesystem::create_directories(dir);
+    const auto path = dir / "large-5120x2280.png";
+    const auto png = encode_solid_png(5120, 2280, 0xFFFF0000u);
+    REQUIRE(!png.empty());
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(png.data(), static_cast<std::streamsize>(png.size()));
+        REQUIRE(out.good());
+    }
+
+    KittyGraphicsEngine graphics; // 320 MiB cache, 128 MiB per image.
+    const std::string reply = graphics.process_apc_sequence(
+        "Ga=t,t=f,f=100,i=500;" + base64_encode(path.string()), 0, 0);
+    CHECK(reply == "\x1b_Gi=500;OK\x1b\\");
+    REQUIRE(graphics.get_image(500) != nullptr);
+    CHECK(graphics.get_image(500)->image.width() == 5120);
+    CHECK(graphics.get_image(500)->image.height() == 2280);
+    CHECK(graphics.memory_bytes() == static_cast<size_t>(5120) * 2280 * 4);
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("Kitty LRU protects placed images and prefers unreferenced victims") {
+    KittyGraphicsEngine graphics(8, 8);
+    const std::string pixel = "/wAA/w==";
+    // Image 1 is unreferenced; images 2 and 3 own virtual placements.
+    CHECK(graphics.process_apc_sequence("Ga=t,i=1,f=32,s=1,v=1;" + pixel, 0, 0).find("OK") != std::string::npos);
+    CHECK(graphics.process_apc_sequence("Ga=T,U=1,i=2,c=1,r=1,f=32,s=1,v=1;" + pixel, 0, 0).find("OK") != std::string::npos);
+    CHECK(graphics.process_apc_sequence("Ga=T,U=1,i=3,c=1,r=1,f=32,s=1,v=1;" + pixel, 0, 0).find("OK") != std::string::npos);
+
+    CHECK(graphics.get_image(1) == nullptr);
+    CHECK(graphics.get_image(2) != nullptr);
+    CHECK(graphics.get_image(3) != nullptr);
+    CHECK(graphics.virtual_placements().size() == 2);
+    CHECK(graphics.memory_bytes() == 8);
+
+    // Re-placing the evicted unreferenced image must fail; its virtual
+    // placement must not be created as a side effect.
+    CHECK(graphics.process_apc_sequence("Ga=p,U=1,i=1,p=9,c=1,r=1,C=1;", 0, 0) ==
+          "\x1b_Gi=1;ENOENT:failed to load image\x1b\\");
+    CHECK(graphics.find_virtual_placement(1, 9) == nullptr);
+}
+
+TEST_CASE("Kitty LRU soft-overcommits on-screen images but enforces a hard cap") {
+    KittyGraphicsEngine graphics(8, 8);
+    const std::string pixel = "/wAA/w==";
+    for (uint32_t id = 2; id <= 6; ++id) {
+        CHECK(graphics.process_apc_sequence(
+            "Ga=T,U=1,i=" + std::to_string(id) + ",c=1,r=1,f=32,s=1,v=1;" + pixel, 0, 0)
+            .find("OK") != std::string::npos);
+    }
+    // Four 4-byte on-screen images reach the 16-byte hard cap (2 * max).
+    // The fifth evicts the oldest referenced image as a last resort.
+    CHECK(graphics.get_image(2) == nullptr);
+    CHECK(graphics.get_image(3) != nullptr);
+    CHECK(graphics.get_image(4) != nullptr);
+    CHECK(graphics.get_image(5) != nullptr);
+    CHECK(graphics.get_image(6) != nullptr);
+    CHECK(graphics.memory_bytes() == 16);
+}
+
+TEST_CASE("Kitty d=a keeps virtual placements while clearing real placements") {
+    KittyGraphicsEngine graphics;
+    CHECK(graphics.process_apc_sequence(
+        "Ga=T,U=1,i=7,c=1,r=1,f=32,s=1,v=1;/wAA/w==", 0, 0).find("OK") != std::string::npos);
+    REQUIRE(graphics.virtual_placements().size() == 1);
+    CHECK(graphics.process_apc_sequence("Ga=T,i=8,f=32,s=1,v=1;/wAA/w==", 0, 0).find("OK") != std::string::npos);
+    REQUIRE(graphics.placements().size() == 1);
+
+    CHECK(graphics.process_apc_sequence("Ga=d,d=a", 0, 0) == "\x1b_Gi=0;OK\x1b\\");
+    CHECK(graphics.placements().empty());
+    CHECK(graphics.virtual_placements().size() == 1);
+    CHECK(graphics.find_virtual_placement(7, 0) != nullptr);
+    CHECK(graphics.get_image(7) != nullptr);
+    CHECK(graphics.get_image(8) != nullptr);
+}
+
+TEST_CASE("Kitty image update handler fires on retransmit and bumps serial") {
+    KittyGraphicsEngine graphics;
+    int updates = 0;
+    int virtual_changes = 0;
+    uint32_t last_id = 0;
+    const pixman_image_t* last_image = nullptr;
+    graphics.set_image_update_handler([&](uint32_t id, pixman_image_t* image) {
+        ++updates;
+        last_id = id;
+        last_image = image;
+    });
+    graphics.set_virtual_placement_change_handler([&] { ++virtual_changes; });
+
+    CHECK(graphics.process_apc_sequence(
+        "Ga=T,U=1,i=7,c=1,r=1,f=32,s=1,v=1;/wAA/w==", 0, 0).find("OK") != std::string::npos);
+    REQUIRE(graphics.get_image(7) != nullptr);
+    const uint64_t first_serial = graphics.get_image(7)->serial;
+    CHECK(updates == 1);
+    CHECK(virtual_changes == 1);
+
+    CHECK(graphics.process_apc_sequence(
+        "Ga=t,i=7,f=32,s=1,v=1;AP8A/w==", 0, 0).find("OK") != std::string::npos);
+    REQUIRE(graphics.get_image(7) != nullptr);
+    CHECK(graphics.get_image(7)->serial > first_serial);
+    CHECK(updates == 2);
+    CHECK(virtual_changes == 2);
+    CHECK(last_id == 7);
+    CHECK(last_image == graphics.get_image(7)->image.get());
+}
+
+TEST_CASE("Kitty same-id retransmit refreshes direct placement bitmap") {
+    gritty::core::SessionConfig config;
+    gritty::core::TerminalSession session(config, nullptr, nullptr, nullptr);
+    auto& gfx = session.engine().kitty_graphics();
+    CHECK(gfx.process_apc_sequence("Ga=T,i=70,f=32,s=1,v=1;/wAA/w==", 0, 0).find("OK") != std::string::npos);
+    REQUIRE(session.engine().images().size() == 1);
+    CHECK(session.engine().images().front().image.data()[0] == 0xFFFF0000u);
+
+    CHECK(gfx.process_apc_sequence("Ga=t,i=70,f=32,s=1,v=1;AP8A/w==", 0, 0).find("OK") != std::string::npos);
+    REQUIRE(session.engine().images().size() == 1);
+    CHECK(session.engine().images().front().image.data()[0] == 0xFF00FF00u);
 }
 
 TEST_CASE("Kitty image.nvim workflow: d=i keeps image cache, d=I drops, S/O slicing, X/Y offsets, >INT32 ID") {

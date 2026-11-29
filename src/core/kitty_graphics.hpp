@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -63,6 +64,9 @@ struct KittyVirtualPlacement {
 
 struct KittyImage {
     uint32_t id{0};
+    // Monotonic identity of this bitmap. Re-transmitting the same image id
+    // produces a new serial so render-side caches cannot alias old pixels.
+    uint64_t serial{0};
     util::PixmanImage image;
     size_t byte_size{0};
     std::list<uint32_t>::iterator lru_it;
@@ -70,7 +74,12 @@ struct KittyImage {
 
 class KittyGraphicsEngine final {
 public:
-    explicit KittyGraphicsEngine(size_t max_memory_bytes = 128 * 1024 * 1024);
+    static constexpr size_t kDefaultMaxMemoryBytes = size_t{320} << 20;
+    static constexpr size_t kDefaultMaxImageBytes = size_t{128} << 20;
+
+    explicit KittyGraphicsEngine(
+        size_t max_memory_bytes = kDefaultMaxMemoryBytes,
+        size_t max_image_bytes = kDefaultMaxImageBytes);
     ~KittyGraphicsEngine() = default;
 
     KittyGraphicsEngine(const KittyGraphicsEngine&) = delete;
@@ -91,11 +100,15 @@ public:
     using PlacementHandler = std::function<void(KittyPlacement& placement, pixman_image_t* image)>;
     using DeleteHandler = std::function<void(uint32_t image_id)>;
     using PlacementDeleteHandler = std::function<void(const KittyPlacement&)>;
+    using ImageUpdateHandler = std::function<void(uint32_t image_id, pixman_image_t* image)>;
     using ClearImagesHandler = std::function<void()>;
     using VirtualPlacementChangeHandler = std::function<void()>;
     void set_placement_handler(PlacementHandler handler) { placement_handler_ = std::move(handler); }
     void set_delete_handler(DeleteHandler handler) { delete_handler_ = std::move(handler); }
     void set_placement_delete_handler(PlacementDeleteHandler handler) { placement_delete_handler_ = std::move(handler); }
+    // Called after a successful store, including same-id replacement, so the
+    // terminal can refresh direct PlacedImage bitmap references.
+    void set_image_update_handler(ImageUpdateHandler handler) { image_update_handler_ = std::move(handler); }
     void set_clear_images_handler(ClearImagesHandler handler) { clear_images_handler_ = std::move(handler); }
     void set_virtual_placement_change_handler(VirtualPlacementChangeHandler handler) {
         virtual_placement_change_handler_ = std::move(handler);
@@ -121,8 +134,10 @@ private:
         bool compressed
     );
 
-    size_t max_memory_{128 * 1024 * 1024};
+    size_t max_memory_{kDefaultMaxMemoryBytes};
+    size_t max_image_bytes_{kDefaultMaxImageBytes};
     size_t current_memory_{0};
+    uint64_t next_image_serial_{1};
     uint32_t next_auto_id_{1};
     uint64_t next_placement_uid_{1};
     bool active_alt_screen_{false};
@@ -172,6 +187,7 @@ private:
 
     static KittyRequest parse_control(std::string_view control_part,
                                       const PendingChunkTransmission& pending);
+    [[nodiscard]] bool image_is_referenced(uint32_t image_id) const noexcept;
     bool handle_delete(const KittyRequest& request, int cursor_col, int cursor_row);
     bool load_source(const KittyRequest& request, std::string_view payload,
                      std::vector<uint8_t>& decoded, util::MappedBuffer& mapping,
@@ -181,6 +197,7 @@ private:
     PlacementHandler placement_handler_;
     DeleteHandler delete_handler_;
     PlacementDeleteHandler placement_delete_handler_;
+    ImageUpdateHandler image_update_handler_;
     ClearImagesHandler clear_images_handler_;
     VirtualPlacementChangeHandler virtual_placement_change_handler_;
     std::unordered_map<uint32_t, KittyImage> images_;
