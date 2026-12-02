@@ -1,6 +1,6 @@
 cask "gritty" do
-  version "2026.11.30"
-  sha256 "988e092262f41e5e111528065757cfb0999429294a22878e22dfc803e7330335"
+  version "2026.12.3"
+  sha256 "0b2e1693a29e1340bf2d71cc86995d73eab3081598c6827acbea440bd5142d87"
 
   # Local dry-run URL:
   # url "file://#{Dir.home}/Downloads/gritty-#{version}-macos-arm64.tar.gz"
