@@ -1620,3 +1620,56 @@ TEST_CASE("DECSCNM reverse video swaps default foreground and background across 
     CHECK(target.data()[0] == 0xFFDDDDDDu);
     CHECK(target.data()[(height / 2) * stride + 4 * cw + 2] == 0xFFDDDDDDu);
 }
+
+TEST_CASE("Incremental redraw after italic/bold/diagonal cells leaves no stray pixels in neighbours") {
+    const auto path = find_test_font();
+    if (path.empty()) return;
+    FontEngine fonts;
+    REQUIRE(fonts.load_font(path, 14.0, 144));
+
+    const int cw = fonts.metrics().cell_width;
+    const int ch = fonts.metrics().cell_height;
+    const int width = 8 * cw;
+    const int height = 3 * ch;
+
+    for (const bool batching : {true, false}) {
+        TerminalEngine engine(8, 3);
+        engine.set_cursor_visible(false);
+        auto& grid = engine.grid();
+
+        Cell italic_cell;
+        italic_cell.codepoint = U'f';
+        italic_cell.attrs.italic = true;
+        italic_cell.attrs.bold = true;
+        grid.set_cell(2, 1, italic_cell);
+
+        Cell diag_cell;
+        diag_cell.codepoint = U'\u2573'; // Box drawings light diagonal cross.
+        grid.set_cell(5, 1, diag_cell);
+
+        gritty::util::PixmanImage target(pixman_image_create_bits(PIXMAN_a8r8g8b8, width, height, nullptr, 0));
+        gritty::util::PixmanImage reference(pixman_image_create_bits(PIXMAN_a8r8g8b8, width, height, nullptr, 0));
+        REQUIRE(target.valid());
+        REQUIRE(reference.valid());
+
+        CpuRenderer renderer(fonts);
+        renderer.set_glyph_batching(batching);
+        gritty::util::PixmanRegion damage;
+        renderer.render(engine, target.get(), &damage, true);
+
+        // Erase only the modified cells; neighbouring cells stay clean and must
+        // not carry leaked ink from the previous frame.
+        grid.set_cell(2, 1, Cell{});
+        grid.set_cell(5, 1, Cell{});
+        renderer.render(engine, target.get(), &damage, false);
+
+        CpuRenderer fresh(fonts);
+        fresh.set_glyph_batching(batching);
+        fresh.render(engine, reference.get(), nullptr, true);
+
+        const int count = height * (target.stride() / 4);
+        for (int i = 0; i < count; ++i) {
+            REQUIRE(target.data()[i] == reference.data()[i]);
+        }
+    }
+}

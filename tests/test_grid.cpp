@@ -310,3 +310,23 @@ TEST_CASE("clean_from tail tracking handles BCE backgrounds and scroll-overflow 
     grid.scroll_up(0, 3, 1);
     CHECK(grid.has_pending_scroll());
 }
+
+TEST_CASE("Full-region scroll drop marks previously queued scroll regions dirty") {
+    ScreenGrid grid(8, 6);
+    grid.reset_damage();
+
+    // Queue a scroll on rows 0..3, then replace a disjoint 1-row region (row 5).
+    grid.scroll_up(0, 3, 1);
+    REQUIRE(grid.has_pending_scroll());
+    // Clear row 0..2 dirty flags to simulate clean shifted rows before the second op.
+    for (int y = 0; y < 3; ++y) grid.row(y).reset_damage();
+
+    grid.scroll_up(5, 5, 1);
+    CHECK_FALSE(grid.has_pending_scroll());
+    for (int y = 0; y <= 3; ++y) {
+        CHECK(grid.row(y).dirty);
+        CHECK(grid.row(y).damage_start == 0);
+        CHECK(grid.row(y).damage_end == 7);
+    }
+    CHECK(grid.row(5).dirty);
+}

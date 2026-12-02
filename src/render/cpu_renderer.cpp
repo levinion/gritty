@@ -28,6 +28,45 @@ void composite_cached_glyph(pixman_image_t* target, pixman_image_t* solid,
     }
 }
 
+[[nodiscard]] bool glyph_fits_cell(
+    const CachedGlyph& glyph,
+    int span_w,
+    int cell_h,
+    const FontMetrics& metrics
+) noexcept {
+    const int top = metrics.ascent - glyph.bearing_y;
+    return glyph.bearing_x >= 0 &&
+           glyph.bearing_x + glyph.width <= span_w &&
+           top >= 0 &&
+           top + glyph.height <= cell_h;
+}
+
+void composite_clipped_glyph(
+    pixman_image_t* target,
+    pixman_image_t* solid,
+    const CachedGlyph& glyph,
+    int x,
+    int y,
+    int clip_x,
+    int clip_y,
+    int clip_w,
+    int clip_h
+) noexcept {
+    if (clip_w <= 0 || clip_h <= 0) return;
+    if (x >= clip_x && x + glyph.width <= clip_x + clip_w &&
+        y >= clip_y && y + glyph.height <= clip_y + clip_h) {
+        composite_cached_glyph(target, solid, glyph, x, y);
+        return;
+    }
+    pixman_region32_t clip;
+    pixman_region32_init_rect(&clip, clip_x, clip_y,
+        static_cast<unsigned>(clip_w), static_cast<unsigned>(clip_h));
+    pixman_image_set_clip_region32(target, &clip);
+    composite_cached_glyph(target, solid, glyph, x, y);
+    pixman_image_set_clip_region32(target, nullptr);
+    pixman_region32_fini(&clip);
+}
+
 struct OverlayGlyph {
     char32_t cp{0};
     int width{0};
@@ -298,8 +337,10 @@ void CpuRenderer::render(
                 !BoxDrawingRenderer::is_box_or_block(cp);
             if (plain_glyph) {
                 const CachedGlyph* glyph = font_engine_.get_glyph(cp, cell.attrs.bold, cell.attrs.italic);
+                const int span_w = cell_w * (cell.attrs.width > 1 ? cell.attrs.width : 1);
                 if (glyph && glyph->mask.valid() && glyph->width > 0 && glyph->height > 0 &&
-                    !glyph->is_color && !glyph->is_subpixel) {
+                    !glyph->is_color && !glyph->is_subpixel &&
+                    glyph_fits_cell(*glyph, span_w, cell_h, metrics)) {
                     const uint32_t fg = resolve_foreground(cell, engine);
                     const bool atlas_reset = glyph_atlas_ && atlas_entries_ >= 8192 &&
                         (glyph->atlas_generation != atlas_generation_ || !glyph->atlas_handle);
@@ -1354,8 +1395,9 @@ void CpuRenderer::render_cell_foreground(
         if (cp != 0) {
             const CachedGlyph* glyph = font_engine_.get_glyph(cp, cell.attrs.bold, cell.attrs.italic);
             if (glyph && glyph->mask.valid() && glyph->width > 0 && glyph->height > 0) {
-                composite_cached_glyph(target, glyph_solid, *glyph,
-                    px + glyph->bearing_x, py + metrics.ascent - glyph->bearing_y);
+                composite_clipped_glyph(target, glyph_solid, *glyph,
+                    px + glyph->bearing_x, py + metrics.ascent - glyph->bearing_y,
+                    px, py, span_w, cell_h);
             }
         }
     }
@@ -1364,8 +1406,9 @@ void CpuRenderer::render_cell_foreground(
     if (cell.attrs.underline_style != 0) {
         uint32_t ul_argb = extra.underline_color.is_default() ? fg_argb : resolve_color(extra.underline_color, engine, false);
         pixman_color_t ul_pcol = to_pixman_color(ul_argb);
-        int ul_y = py + metrics.ascent + metrics.underline_pos;
-        int ul_h = std::max(1, metrics.underline_thickness);
+        const int ul_h = std::max(1, std::min(metrics.underline_thickness, cell_h));
+        const int ul_max_y = py + cell_h - ul_h;
+        const int ul_y = std::clamp(py + metrics.ascent + metrics.underline_pos, py, ul_max_y);
 
         auto ustyle = static_cast<core::UnderlineStyle>(cell.attrs.underline_style);
         switch (ustyle) {
@@ -1375,39 +1418,52 @@ void CpuRenderer::render_cell_foreground(
                 break;
             }
             case core::UnderlineStyle::Double: {
+                const int lower_y = std::clamp(ul_y + 1, py, ul_max_y);
+                const int upper_y = std::clamp(lower_y - ul_h - 1, py, ul_max_y);
                 pixman_rectangle16_t r[2] = {
-                    {static_cast<int16_t>(px), static_cast<int16_t>(ul_y - ul_h - 1), static_cast<uint16_t>(span_w), static_cast<uint16_t>(ul_h)},
-                    {static_cast<int16_t>(px), static_cast<int16_t>(ul_y + 1), static_cast<uint16_t>(span_w), static_cast<uint16_t>(ul_h)}
+                    {static_cast<int16_t>(px), static_cast<int16_t>(upper_y), static_cast<uint16_t>(span_w), static_cast<uint16_t>(ul_h)},
+                    {static_cast<int16_t>(px), static_cast<int16_t>(lower_y), static_cast<uint16_t>(span_w), static_cast<uint16_t>(ul_h)}
                 };
                 pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &ul_pcol, 2, r);
                 break;
             }
             case core::UnderlineStyle::Dotted: {
-                int dot_w = std::max(1, cell_w / 4);
+                const int dot_w = std::max(1, cell_w / 4);
                 pixman_rectangle16_t dots[8];
                 int num_dots = 0;
                 for (int dx = 0; dx < span_w && num_dots < 8; dx += dot_w * 2) {
-                    dots[num_dots++] = {static_cast<int16_t>(px + dx), static_cast<int16_t>(ul_y), static_cast<uint16_t>(dot_w), static_cast<uint16_t>(ul_h)};
+                    const int w = std::min(dot_w, span_w - dx);
+                    dots[num_dots++] = {static_cast<int16_t>(px + dx), static_cast<int16_t>(ul_y), static_cast<uint16_t>(w), static_cast<uint16_t>(ul_h)};
                 }
                 pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &ul_pcol, num_dots, dots);
                 break;
             }
             case core::UnderlineStyle::Dashed: {
-                int dash_w = std::max(2, span_w / 2);
-                pixman_rectangle16_t dashes[2] = {
-                    {static_cast<int16_t>(px), static_cast<int16_t>(ul_y), static_cast<uint16_t>(dash_w - 1), static_cast<uint16_t>(ul_h)},
-                    {static_cast<int16_t>(px + dash_w + 1), static_cast<int16_t>(ul_y), static_cast<uint16_t>(span_w - dash_w - 1), static_cast<uint16_t>(ul_h)}
-                };
-                pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &ul_pcol, 2, dashes);
+                const int dash_w = std::max(2, span_w / 2);
+                pixman_rectangle16_t dashes[2];
+                int num_dashes = 0;
+                if (dash_w - 1 > 0) {
+                    dashes[num_dashes++] = {static_cast<int16_t>(px), static_cast<int16_t>(ul_y),
+                        static_cast<uint16_t>(std::min(dash_w - 1, span_w)), static_cast<uint16_t>(ul_h)};
+                }
+                if (dash_w + 1 < span_w) {
+                    dashes[num_dashes++] = {static_cast<int16_t>(px + dash_w + 1), static_cast<int16_t>(ul_y),
+                        static_cast<uint16_t>(span_w - dash_w - 1), static_cast<uint16_t>(ul_h)};
+                }
+                if (num_dashes > 0) {
+                    pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &ul_pcol, num_dashes, dashes);
+                }
                 break;
             }
             case core::UnderlineStyle::Curly: {
                 // Wave zigzag
+                const int low_y = std::clamp(ul_y + 1, py, ul_max_y);
+                const int high_y = std::clamp(ul_y - 1, py, ul_max_y);
                 pixman_rectangle16_t wave[4] = {
-                    {static_cast<int16_t>(px), static_cast<int16_t>(ul_y + 1), static_cast<uint16_t>(span_w / 4), static_cast<uint16_t>(ul_h)},
-                    {static_cast<int16_t>(px + span_w / 4), static_cast<int16_t>(ul_y - 1), static_cast<uint16_t>(span_w / 4), static_cast<uint16_t>(ul_h)},
-                    {static_cast<int16_t>(px + span_w / 2), static_cast<int16_t>(ul_y + 1), static_cast<uint16_t>(span_w / 4), static_cast<uint16_t>(ul_h)},
-                    {static_cast<int16_t>(px + (3 * span_w) / 4), static_cast<int16_t>(ul_y - 1), static_cast<uint16_t>(span_w - (3 * span_w) / 4), static_cast<uint16_t>(ul_h)}
+                    {static_cast<int16_t>(px), static_cast<int16_t>(low_y), static_cast<uint16_t>(span_w / 4), static_cast<uint16_t>(ul_h)},
+                    {static_cast<int16_t>(px + span_w / 4), static_cast<int16_t>(high_y), static_cast<uint16_t>(span_w / 4), static_cast<uint16_t>(ul_h)},
+                    {static_cast<int16_t>(px + span_w / 2), static_cast<int16_t>(low_y), static_cast<uint16_t>(span_w / 4), static_cast<uint16_t>(ul_h)},
+                    {static_cast<int16_t>(px + (3 * span_w) / 4), static_cast<int16_t>(high_y), static_cast<uint16_t>(span_w - (3 * span_w) / 4), static_cast<uint16_t>(ul_h)}
                 };
                 pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &ul_pcol, 4, wave);
                 break;
@@ -1419,8 +1475,8 @@ void CpuRenderer::render_cell_foreground(
 
     // OSC 8 hyperlink: underline it so the link is visible (tmux forwards links).
     if (extra.hyperlink_id != 0 && cell.attrs.underline_style == 0) {
-        const int link_y = py + metrics.ascent + metrics.underline_pos;
-        const int link_h = std::max(1, metrics.underline_thickness);
+        const int link_h = std::max(1, std::min(metrics.underline_thickness, cell_h));
+        const int link_y = std::clamp(py + metrics.ascent + metrics.underline_pos, py, py + cell_h - link_h);
         pixman_rectangle16_t link = {
             static_cast<int16_t>(px), static_cast<int16_t>(link_y),
             static_cast<uint16_t>(span_w), static_cast<uint16_t>(link_h)
@@ -1503,8 +1559,9 @@ void CpuRenderer::render_preedit(
         const CachedGlyph* glyph = font_engine_.get_glyph(g.cp, false, false);
         if (glyph && glyph->mask.valid() && glyph->width > 0 && glyph->height > 0) {
             pixman_image_t* solid = get_solid_fill(g.selected ? bg_argb : fg_argb);
-            composite_cached_glyph(target, solid, *glyph,
-                gx0 + glyph->bearing_x, bar_y + metrics.ascent - glyph->bearing_y);
+            composite_clipped_glyph(target, solid, *glyph,
+                gx0 + glyph->bearing_x, bar_y + metrics.ascent - glyph->bearing_y,
+                bar_x, bar_y, bar_w, bar_h);
         }
     }
 
@@ -1603,8 +1660,9 @@ void CpuRenderer::render_status_banner(
         const CachedGlyph* glyph = font_engine_.get_glyph(g.cp, false, false);
         if (glyph && glyph->mask.valid() && glyph->width > 0 && glyph->height > 0) {
             const int gx0 = (start_col + g.col_offset) * cell_w;
-            composite_cached_glyph(target, solid, *glyph,
-                gx0 + glyph->bearing_x, bar_y + metrics.ascent - glyph->bearing_y);
+            composite_clipped_glyph(target, solid, *glyph,
+                gx0 + glyph->bearing_x, bar_y + metrics.ascent - glyph->bearing_y,
+                bar_x, bar_y, bar_w, bar_h);
         }
     }
 

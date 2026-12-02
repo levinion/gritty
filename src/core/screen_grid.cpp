@@ -230,7 +230,7 @@ void ScreenGrid::record_scroll(int top, int bottom, int rows) {
 
     if (std::abs(rows) >= region) {
         // The whole region was replaced; no pixel shift can survive.
-        scroll_ops_.clear();
+        drop_scrolls();
         repaint_region(top, bottom);
         last_dropped_top_ = top;
         last_dropped_bottom_ = bottom;

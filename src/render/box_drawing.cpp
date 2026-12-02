@@ -304,7 +304,13 @@ void draw_diagonal(pixman_image_t* dst, const pixman_color_t& color,
         int err = dx - dy;
         const int off = thick / 2;
         while (true) {
-            fill_rect(dst, color, x0 - off, y0 - off, thick, thick);
+            const int rx0 = std::max(x, x0 - off);
+            const int ry0 = std::max(y, y0 - off);
+            const int rx1 = std::min(x + w, x0 - off + thick);
+            const int ry1 = std::min(y + h, y0 - off + thick);
+            if (rx1 > rx0 && ry1 > ry0) {
+                fill_rect(dst, color, rx0, ry0, rx1 - rx0, ry1 - ry0);
+            }
             if (x0 == x1 && y0 == y1) break;
             const int e2 = 2 * err;
             if (e2 > -dy) { err -= dy; x0 += sx; }
