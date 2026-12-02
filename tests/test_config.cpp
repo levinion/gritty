@@ -145,7 +145,7 @@ TEST_CASE("TomlLoader parses window decorations") {
     CHECK(parse_window_decorations("BUTTONLESS") == WindowDecorations::Buttonless);
     CHECK_FALSE(parse_window_decorations("borderless").has_value());
 
-    for (const auto pair : {
+    for (const auto& pair : {
         std::pair<const char*, WindowDecorations>{"full", WindowDecorations::Full},
         {"none", WindowDecorations::None},
         {"Transparent", WindowDecorations::Transparent},
@@ -176,7 +176,7 @@ TEST_CASE("OSC 52 modes parse case-insensitively from TOML and overrides") {
     CHECK_FALSE(parse_osc52_mode("read").has_value());
     CHECK(AppConfig{}.main.osc52 == Osc52Mode::CopyOnly);
 
-    for (const auto pair : {
+    for (const auto& pair : {
         std::pair<const char*, Osc52Mode>{"disabled", Osc52Mode::Disabled},
         {"COPY-ONLY", Osc52Mode::CopyOnly},
         {"paste-only", Osc52Mode::PasteOnly},

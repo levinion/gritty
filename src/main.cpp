@@ -54,7 +54,7 @@ std::string find_default_config() {
     return "";
 }
 
-std::string resolve_home_dir() {
+[[maybe_unused]] std::string resolve_home_dir() {
     const char* env_home = std::getenv("HOME");
     if (env_home && *env_home) return std::string(env_home);
     if (const passwd* pw = ::getpwuid(::getuid()); pw && pw->pw_dir && *pw->pw_dir) {
@@ -63,7 +63,7 @@ std::string resolve_home_dir() {
     return {};
 }
 
-std::string absolutize_path(std::string_view raw, const std::string& base_dir) {
+[[maybe_unused]] std::string absolutize_path(std::string_view raw, const std::string& base_dir) {
     if (raw.empty()) return {};
     std::filesystem::path p(raw);
     if (p.is_absolute() || base_dir.empty()) return p.lexically_normal().string();
@@ -79,7 +79,7 @@ struct PreparedWindowConfig {
     std::string resolved_cwd;
 };
 
-std::expected<PreparedWindowConfig, std::string> prepare_window_config(
+[[maybe_unused]] std::expected<PreparedWindowConfig, std::string> prepare_window_config(
     const platform::LaunchRequest& req,
     const std::string& home_dir
 ) {

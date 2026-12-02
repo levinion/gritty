@@ -83,6 +83,41 @@ elif host_os == 'linux'
     xkbcommon_dep,
     fontconfig_dep,
   ]
+
+  wayland_scanner = find_program('wayland-scanner')
+  wl_proto_dir = wayland_protocols_dep.get_variable(pkgconfig: 'pkgdatadir')
+  # Protocol names double as generated filenames (<name>-client-protocol.h and
+  # <name>-protocol.c). tablet-unstable-v2 is required because
+  # cursor-shape-v1.xml references zwp_tablet_tool_v2.
+  wayland_protocols = [
+    ['xdg-shell', 'stable/xdg-shell/xdg-shell.xml'],
+    ['viewporter', 'stable/viewporter/viewporter.xml'],
+    ['xdg-decoration-unstable-v1', 'unstable/xdg-decoration/xdg-decoration-unstable-v1.xml'],
+    ['fractional-scale-v1', 'staging/fractional-scale/fractional-scale-v1.xml'],
+    ['cursor-shape-v1', 'staging/cursor-shape/cursor-shape-v1.xml'],
+    ['tablet-unstable-v2', 'unstable/tablet/tablet-unstable-v2.xml'],
+    ['text-input-unstable-v3', 'unstable/text-input/text-input-unstable-v3.xml'],
+    ['primary-selection-unstable-v1', 'unstable/primary-selection/primary-selection-unstable-v1.xml'],
+    ['xdg-activation-v1', 'staging/xdg-activation/xdg-activation-v1.xml'],
+  ]
+  wayland_protocol_sources = []
+  foreach protocol : wayland_protocols
+    protocol_name = protocol[0]
+    protocol_xml = join_paths(wl_proto_dir, protocol[1])
+    wayland_protocol_sources += custom_target(
+      protocol_name + '-client-header',
+      input: protocol_xml,
+      output: protocol_name + '-client-protocol.h',
+      command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+    )
+    wayland_protocol_sources += custom_target(
+      protocol_name + '-code',
+      input: protocol_xml,
+      output: protocol_name + '-protocol.c',
+      command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+    )
+  endforeach
+  wayland_protocol_inc = include_directories('.')
 endif
 
 inc_dir = include_directories('src')

@@ -15,6 +15,13 @@ if host_os == 'darwin'
     'platform/macos/application_icon.mm',
     'platform/macos/clipboard.mm',
   )
+elif host_os == 'linux'
+  platform_sources += files(
+    'platform/linux/epoll_loop.cpp',
+    'platform/linux/fc_discovery.cpp',
+    'platform/linux/shm_pool.cpp',
+  )
+  platform_sources += wayland_protocol_sources
 endif
 
 core_sources = files(
@@ -48,9 +55,15 @@ core_sources = files(
 no_exception_args = ['-fno-exceptions']
 cpp_core_args = no_exception_args + ['-fno-rtti']
 
+core_include_dirs = [inc_dir]
+if host_os == 'linux'
+  # Generated <name>-client-protocol.h files live in the build root.
+  core_include_dirs += wayland_protocol_inc
+endif
+
 gritty_core_lib = static_library('gritty_core',
   core_sources,
-  include_directories: inc_dir,
+  include_directories: core_include_dirs,
   dependencies: [common_deps, platform_deps],
   cpp_args: cpp_core_args,
   objcpp_args: no_exception_args,
@@ -58,7 +71,7 @@ gritty_core_lib = static_library('gritty_core',
 
 gritty_core_dep = declare_dependency(
   link_with: gritty_core_lib,
-  include_directories: inc_dir,
+  include_directories: core_include_dirs,
   dependencies: [common_deps, platform_deps],
 )
 
