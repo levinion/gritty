@@ -53,6 +53,7 @@
             pkgs.doctest
             pkgs.libpng
             pkgs.zlib
+            pkgs.xsimd
           ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.wayland
             pkgs.wayland-protocols
@@ -147,6 +148,7 @@ EOF
             pkgs.doctest
             pkgs.libpng
             pkgs.zlib
+            pkgs.xsimd
           ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.wayland
             pkgs.wayland-protocols

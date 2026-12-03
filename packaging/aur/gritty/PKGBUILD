@@ -21,6 +21,7 @@ makedepends=(
   'meson'
   'ninja'
   'pkgconf'
+  'xsimd'
   'wayland-protocols'
 )
 checkdepends=('doctest' 'tmux' 'ttf-dejavu')

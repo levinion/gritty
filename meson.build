@@ -41,6 +41,7 @@ endif
 png_dep = dependency('libpng')
 zlib_dep = dependency('zlib')
 threads_dep = dependency('threads')
+xsimd_dep = dependency('xsimd', include_type: 'system')
 
 common_deps = [
   pixman_dep,
@@ -50,6 +51,7 @@ common_deps = [
   png_dep,
   zlib_dep,
   threads_dep,
+  xsimd_dep,
 ]
 
 platform_deps = []

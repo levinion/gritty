@@ -39,7 +39,7 @@ makepkg -si
 Requires a C++23 compiler, Wayland development headers, and Fontconfig. On Arch Linux:
 
 ```sh
-sudo pacman -S --needed meson ninja pkgconf pixman freetype2 harfbuzz \
+sudo pacman -S --needed meson ninja pkgconf xsimd pixman freetype2 harfbuzz \
   libutf8proc libpng zlib wayland wayland-protocols libxkbcommon fontconfig
 # Optional, for the test suite:
 sudo pacman -S --needed doctest tmux ttf-dejavu
@@ -59,7 +59,7 @@ meson compile -C build/release gritty
 Requires Apple Silicon macOS with Xcode Command Line Tools (`clang++` with C++23 support) and [Homebrew](https://brew.sh) dependencies:
 
 ```sh
-brew install meson ninja pkg-config pixman freetype harfbuzz utf8proc libpng
+brew install meson ninja pkg-config xsimd pixman freetype harfbuzz utf8proc libpng
 # Optional, if you want to build and run the test suite:
 brew install doctest tmux
 ```
@@ -97,7 +97,7 @@ nix build
 ## Features
 
 - **100% CPU Rendering**: Renders into CPU-mapped Pixman buffers (`IOSurface` BGRA on macOS, `wl_shm` on Linux) with FreeType2 + HarfBuzz shaping and procedural box/block drawing — no Metal, OpenGL, Vulkan, or CoreText rasterization (CoreText on macOS and Fontconfig on Linux are used strictly for font/fallback discovery).
-- **Low-Latency Frame Pipeline**: Dirty-row damage tracking, row-index scroll rotation (`DECSTBM` in `O(1)`), `memmove` scroll blitting, ARM64 NEON fast paths, and 2 ms frame coalescing over a single-threaded `kqueue` (macOS) or `epoll` (Linux) loop.
+- **Low-Latency Frame Pipeline**: Dirty-row damage tracking, row-index scroll rotation (`DECSTBM` in `O(1)`), `memmove` scroll blitting, portable `xsimd` fast paths (NEON / SSE2 / AVX2), and 2 ms frame coalescing over a single-threaded `kqueue` (macOS) or `epoll` (Linux) loop.
 - **Native macOS Integration**: Single Dock icon with independent windows, Retina scaling, IME inline preedit, per-window font zoom, and optional `Cmd+Q` quit confirmation (`window.confirm_quit`: `"needed"` / `"always"` / `"never"`).
 - **Native Linux/Wayland Integration**: `xdg-shell` windows, server-side decorations (`xdg-decoration`), fractional scaling with `Viewporter`, `cursor-shape-v1`, `xdg-activation-v1`, `text-input-v3` IME with preedit and candidate-window placement, clipboard and primary selection, multi-window support, and dynamic window titles.
 - **`tmux`-First Non-Goals**: Deliberately omits built-in scrollback, resize reflow, copy/selection mode, search overlays, tabs, splits, daemon mode, and Sixel — `tmux` handles those.
@@ -249,7 +249,7 @@ On Linux/Wayland, run the same suite against [`foot`](https://codeberg.org/dnkl/
 python3 benchmark/run.py --targets gritty,foot
 ```
 
-A quick caveat on why the gap is so large, especially on partial scroll regions: Gritty carries zero scrollback history (delegated to `tmux`), rotates a `uint16_t` row index table instead of moving cells during `DECSTBM` scrolls, scans ASCII with ARM64 NEON, and runs a single-threaded `kqueue` (macOS) or `epoll` (Linux) loop with 2 ms frame coalescing instead of synchronizing a separate PTY/render thread with a 10k-line history ring. On heavy non-CJK `unicode` streams where Gritty falls back to `utf8proc` and FreeType glyph loads, Alacritty edges ahead.
+A quick caveat on why the gap is so large, especially on partial scroll regions: Gritty carries zero scrollback history (delegated to `tmux`), rotates a `uint16_t` row index table instead of moving cells during `DECSTBM` scrolls, scans ASCII with portable xsimd, and runs a single-threaded `kqueue` (macOS) or `epoll` (Linux) loop with 2 ms frame coalescing instead of synchronizing a separate PTY/render thread with a 10k-line history ring. On heavy non-CJK `unicode` streams where Gritty falls back to `utf8proc` and FreeType glyph loads, Alacritty edges ahead.
 
 ## Development
 
