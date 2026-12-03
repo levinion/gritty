@@ -1089,7 +1089,8 @@ void WaylandSurface::ring_bell() {
     auto& state = *impl_;
     if (state.focused || !state.display || !state.surface) return;
     auto* activation = state.display->activation();
-    if (!activation) return;
+    auto* seat = state.display->seat();
+    if (!activation || !seat || state.display->last_serial() == 0) return;
 
     if (state.activation_token) {
         xdg_activation_token_v1_destroy(state.activation_token);
@@ -1103,8 +1104,7 @@ void WaylandSurface::ring_bell() {
     xdg_activation_token_v1_set_surface(
         state.activation_token, state.surface);
     xdg_activation_token_v1_set_serial(
-        state.activation_token, state.display->last_serial(),
-        state.display->seat());
+        state.activation_token, state.display->last_serial(), seat);
     xdg_activation_token_v1_commit(state.activation_token);
     state.display->flush();
 }

@@ -81,9 +81,9 @@ void text_input_enter(
         text_input,
         ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
         ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_TERMINAL);
+    // send_cursor_rect() commits and flushes. A second empty commit here
+    // would advance the text-input serial again and trigger a redundant done.
     state.send_cursor_rect(target->cursor_rect(), true);
-    zwp_text_input_v3_commit(text_input);
-    if (state.display) state.display->flush();
 }
 
 void text_input_leave(

@@ -255,6 +255,7 @@ struct WaylandClipboardState {
 
     std::unordered_map<wl_data_offer*, ClipboardOffer> clipboard_offers;
     wl_data_offer* clipboard_offer{nullptr};
+    wl_data_offer* dnd_offer{nullptr};
     std::unordered_map<zwp_primary_selection_offer_v1*, PrimaryOffer>
         primary_offers;
     zwp_primary_selection_offer_v1* primary_offer{nullptr};
@@ -350,22 +351,54 @@ void data_device_data_offer(
     wl_data_offer* offer
 ) {
     if (!offer) return;
-    static_cast<WaylandClipboardState*>(data)->ensure_clipboard_offer(offer);
+    auto& state = *static_cast<WaylandClipboardState*>(data);
+    if (offer == state.dnd_offer) return;
+    state.ensure_clipboard_offer(offer);
+}
+
+void destroy_dnd_offer(WaylandClipboardState& state) {
+    if (!state.dnd_offer) return;
+    if (state.clipboard_offer == state.dnd_offer) state.clipboard_offer = nullptr;
+    const auto it = state.clipboard_offers.find(state.dnd_offer);
+    if (it != state.clipboard_offers.end()) state.clipboard_offers.erase(it);
+    wl_data_offer_destroy(state.dnd_offer);
+    state.dnd_offer = nullptr;
 }
 
 void data_device_enter(
-    void*,
+    void* data,
     wl_data_device*,
-    uint32_t,
+    uint32_t serial,
     wl_surface*,
     wl_fixed_t,
     wl_fixed_t,
-    wl_data_offer*
-) {}
+    wl_data_offer* offer
+) {
+    auto& state = *static_cast<WaylandClipboardState*>(data);
+    if (!offer) return;
+    if (state.dnd_offer == offer) {
+        wl_data_offer_accept(offer, serial, nullptr);
+        return;
+    }
+    destroy_dnd_offer(state);
+    // A DnD offer is also announced through data_offer; it must not remain in
+    // the clipboard offer map. Explicitly reject the drag.
+    if (state.clipboard_offer == offer) state.clipboard_offer = nullptr;
+    const auto it = state.clipboard_offers.find(offer);
+    if (it != state.clipboard_offers.end()) state.clipboard_offers.erase(it);
+    state.dnd_offer = offer;
+    wl_data_offer_accept(offer, serial, nullptr);
+}
 
-void data_device_leave(void*, wl_data_device*) {}
+void data_device_leave(void* data, wl_data_device*) {
+    destroy_dnd_offer(*static_cast<WaylandClipboardState*>(data));
+}
+
 void data_device_motion(void*, wl_data_device*, uint32_t, wl_fixed_t, wl_fixed_t) {}
-void data_device_drop(void*, wl_data_device*) {}
+
+void data_device_drop(void* data, wl_data_device*) {
+    destroy_dnd_offer(*static_cast<WaylandClipboardState*>(data));
+}
 
 void data_device_selection(
     void* data,
@@ -451,6 +484,13 @@ WaylandClipboardState::~WaylandClipboardState() {
         wl_data_source_destroy(source);
         source = nullptr;
     }
+    if (dnd_offer) {
+        if (clipboard_offer == dnd_offer) clipboard_offer = nullptr;
+        const auto it = clipboard_offers.find(dnd_offer);
+        if (it != clipboard_offers.end()) clipboard_offers.erase(it);
+        wl_data_offer_destroy(dnd_offer);
+        dnd_offer = nullptr;
+    }
     for (auto& [proxy, offer] : clipboard_offers) {
         (void)offer;
         if (proxy) wl_data_offer_destroy(proxy);
@@ -490,12 +530,13 @@ void WaylandClipboardState::ensure_clipboard_offer(wl_data_offer* offer) {
 }
 
 void WaylandClipboardState::set_clipboard_offer(wl_data_offer* offer) {
+    if (offer && offer == dnd_offer) return;
     if (offer) ensure_clipboard_offer(offer);
 
     std::vector<wl_data_offer*> stale;
     for (const auto& [proxy, entry] : clipboard_offers) {
         (void)entry;
-        if (proxy != offer) stale.push_back(proxy);
+        if (proxy != offer && proxy != dnd_offer) stale.push_back(proxy);
     }
     for (auto* proxy : stale) {
         clipboard_offers.erase(proxy);
