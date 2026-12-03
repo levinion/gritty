@@ -5,14 +5,14 @@
 <h1 align="center">Gritty</h1>
 
 <p align="center">
-  A minimal, CPU-rendered C++23 terminal built for <code>tmux</code> on Apple Silicon macOS.
+  A minimal, CPU-rendered C++23 terminal built for <code>tmux</code> on Apple Silicon macOS and Linux/Wayland.
 </p>
 
-On Linux I am a daily [`foot`](https://codeberg.org/dnkl/foot) user — it is one of the best terminals ever written, and it proved to me that a well-engineered CPU terminal can be faster, lighter, and sharper than most hardware-accelerated ones. When I saw [`foot-macos`](https://github.com/gobijan/foot-macos), it gave me the idea to build Gritty: a native C++23 companion for `tmux` on Apple Silicon macOS, bringing `foot`-style crisp text and low latency without Metal/OpenGL shaders or CoreText's blurry font smoothing.
+On Linux I am a daily [`foot`](https://codeberg.org/dnkl/foot) user — it is one of the best terminals ever written, and it proved to me that a well-engineered CPU terminal can be faster, lighter, and sharper than most hardware-accelerated ones. When I saw [`foot-macos`](https://github.com/gobijan/foot-macos), it gave me the idea to build Gritty: a native C++23 companion for `tmux` on Apple Silicon macOS and Linux/Wayland, bringing `foot`-style crisp text and low latency without Metal/OpenGL/Vulkan shaders or CoreText's blurry font smoothing.
 
-It uses CoreText only to find font files and fallbacks. Everything else — glyph rasterization (FreeType2), shaping (HarfBuzz), compositing (Pixman), and buffer management (`IOSurface`) — happens directly on the CPU.
+On macOS it uses CoreText only to find font files and fallbacks; on Linux it uses Fontconfig. Everything else — glyph rasterization (FreeType2), shaping (HarfBuzz), compositing (Pixman), and buffer management (`IOSurface` on macOS, `wl_shm` on Linux) — happens directly on the CPU.
 
-Because `tmux` already handles panes, tabs, scrollback, search, copy mode, and reflow well, Gritty deliberately implements none of them. Right now only **Apple Silicon macOS (`arm64`)** has a window backend (Intel macOS is unsupported, and a Linux/Wayland backend has not been written yet).
+Because `tmux` already handles panes, tabs, scrollback, search, copy mode, and reflow well, Gritty deliberately implements none of them. Gritty has native window backends for **Apple Silicon macOS (`arm64`)** and **Linux/Wayland**; Intel macOS and Linux/X11 are unsupported.
 
 ## Installation
 
@@ -23,6 +23,35 @@ Install `Gritty.app` and the `gritty` CLI binary from GitHub Releases via the in
 ```sh
 brew tap levinion/gritty https://github.com/levinion/gritty
 brew install --cask gritty
+```
+
+### Arch Linux (AUR)
+
+AUR metadata for the latest release and the development branch lives in [packaging/aur](packaging/aur):
+
+```sh
+cd packaging/aur/gritty       # or packaging/aur/gritty-git
+makepkg -si
+```
+
+### From source (Linux/Wayland)
+
+Requires a C++23 compiler, Wayland development headers, and Fontconfig. On Arch Linux:
+
+```sh
+sudo pacman -S --needed meson ninja pkgconf pixman freetype2 harfbuzz \
+  libutf8proc libpng zlib wayland wayland-protocols libxkbcommon fontconfig
+# Optional, for the test suite:
+sudo pacman -S --needed doctest tmux ttf-dejavu
+```
+
+Clone, build, and launch:
+
+```sh
+git clone https://github.com/levinion/gritty.git && cd gritty
+meson setup build/release --buildtype=release -Dtests=false
+meson compile -C build/release gritty
+./build/release/src/gritty
 ```
 
 ### From source (macOS, without Nix)
@@ -67,9 +96,10 @@ nix build
 
 ## Features
 
-- **100% CPU Rendering**: Renders into CPU-mapped `IOSurface` Pixman buffers (`BGRA`) with FreeType2 + HarfBuzz shaping and procedural box/block drawing — no Metal, OpenGL, or CoreText rasterization (CoreText is used strictly for font/fallback discovery).
-- **Low-Latency Frame Pipeline**: Dirty-row damage tracking, row-index scroll rotation (`DECSTBM` in `O(1)`), `memmove` scroll blitting, ARM64 NEON fast paths, and 2 ms frame coalescing over a single-threaded `kqueue` loop.
+- **100% CPU Rendering**: Renders into CPU-mapped Pixman buffers (`IOSurface` BGRA on macOS, `wl_shm` on Linux) with FreeType2 + HarfBuzz shaping and procedural box/block drawing — no Metal, OpenGL, Vulkan, or CoreText rasterization (CoreText on macOS and Fontconfig on Linux are used strictly for font/fallback discovery).
+- **Low-Latency Frame Pipeline**: Dirty-row damage tracking, row-index scroll rotation (`DECSTBM` in `O(1)`), `memmove` scroll blitting, ARM64 NEON fast paths, and 2 ms frame coalescing over a single-threaded `kqueue` (macOS) or `epoll` (Linux) loop.
 - **Native macOS Integration**: Single Dock icon with independent windows, Retina scaling, IME inline preedit, per-window font zoom, and optional `Cmd+Q` quit confirmation (`window.confirm_quit`: `"needed"` / `"always"` / `"never"`).
+- **Native Linux/Wayland Integration**: `xdg-shell` windows, server-side decorations (`xdg-decoration`), fractional scaling with `Viewporter`, `cursor-shape-v1`, `xdg-activation-v1`, `text-input-v3` IME with preedit and candidate-window placement, clipboard and primary selection, multi-window support, and dynamic window titles.
 - **`tmux`-First Non-Goals**: Deliberately omits built-in scrollback, resize reflow, copy/selection mode, search overlays, tabs, splits, daemon mode, and Sixel — `tmux` handles those.
 
 ### Protocol & Terminal Support
@@ -86,10 +116,10 @@ nix build
 
 | OSC | Purpose | Notes |
 |---|---|---|
-| `0`, `2` | Window title | Updates native macOS window title |
+| `0`, `2` | Window title | Updates the native window title |
 | `4`, `104` | 256-color palette | Query (`?`), set, or reset individual / all palette entries |
 | `7` | Current working directory | Local `file://` URL validation |
-| `8` | Hyperlinks | Clickable via `Cmd+Click` when mouse reporting is off |
+| `8` | Hyperlinks | Clickable via `Cmd+Click` on macOS when mouse reporting is off |
 | `9` | Desktop notification (iTerm2) | Ignores ConEmu `OSC 9;4;...` progress sequences |
 | `10`, `11`, `12` / `110`, `111`, `112` | Default fg, bg, cursor color | Query/set/reset with `;` chaining; preserves window alpha |
 | `22` | Mouse pointer shape | `text`, `pointer`, resize arrows, `crosshair`, `move`, `not-allowed`, `none`, etc. |
@@ -97,7 +127,11 @@ nix build
 | `99` | Desktop notification (Kitty) | `p=?` query, `p=title`/`body`, `d=0/1` chunking, `e=1` base64 |
 | `777` | Desktop notification (urxvt/VTE) | `notify;title;body` via macOS UserNotifications |
 
-## Shortcuts (macOS)
+Desktop notifications (`OSC 9`, `99`, `777`) are displayed through macOS UserNotifications; Linux currently accepts them without a desktop notification backend.
+
+## Shortcuts
+
+### macOS
 
 | Shortcut | Action |
 |---|---|
@@ -113,6 +147,18 @@ nix build
 | `Ctrl+Cmd+F` | Toggle native full screen |
 | `Cmd+M` | Minimize window |
 | `Cmd+H` / `Option+Cmd+H` | Hide Gritty / Hide Others |
+
+### Linux/Wayland
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+Shift+N` | Open a new independent window |
+| `Ctrl+Shift+V` | Paste from the Wayland clipboard (respects bracketed paste) |
+| `Ctrl+Shift+Q` | Quit Gritty (double-press confirmation via `window.confirm_quit`) |
+| `Ctrl+=` / `Ctrl++` | Zoom in (per-window font size `+1pt`) |
+| `Ctrl+-` | Zoom out (per-window font size `-1pt`) |
+| `Ctrl+0` | Reset font size to the configured default |
+| Middle-click | Paste the primary selection (when mouse reporting is off) |
 
 ## Using with `tmux`
 
@@ -135,7 +181,7 @@ gritty -e tmux new -As main
 
 ## Configuration and CLI
 
-Gritty looks for a config file at `--config-file` (or `-c`), then `$XDG_CONFIG_HOME/gritty/config.toml`, then `~/.config/gritty/config.toml`. With no config file, it defaults to `Menlo` at `11.25pt` (`72 DPI` on macOS, matching Alacritty's default sizing), an `800×600` centered window, opaque `#111111` background, full titlebar, and zero padding.
+Gritty looks for a config file at `--config-file` (or `-c`), then `$XDG_CONFIG_HOME/gritty/config.toml`, then `~/.config/gritty/config.toml`. With no config file, it defaults to `Menlo` at `11.25pt` / `72 DPI` on macOS (matching Alacritty's default sizing) and `monospace` at `11.25pt` / `96 DPI` on Linux, an `800×600` centered window, opaque `#111111` background, full titlebar, and zero padding.
 
 Here is a minimal `~/.config/gritty/config.toml` (see [examples/config.toml](examples/config.toml) for all keys):
 
@@ -160,6 +206,9 @@ padding = { x = 6, y = 4 }
 
 [platform.macos]
 font = { normal = { family = "JetBrainsMono Nerd Font" }, size = 12.0 }
+
+[platform.linux]
+font = { normal = { family = "monospace" }, size = 11.25, dpi = 96 }
 ```
 
 Common CLI flags (`gritty --help` for the full list):
@@ -194,7 +243,13 @@ Median over 20 runs (`n=12`/`10` for Alacritty's slowest region cases). Reproduc
 python3 benchmark/run.py --targets gritty,alacritty
 ```
 
-A quick caveat on why the gap is so large, especially on partial scroll regions: Gritty carries zero scrollback history (delegated to `tmux`), rotates a `uint16_t` row index table instead of moving cells during `DECSTBM` scrolls, scans ASCII with ARM64 NEON, and runs a single-threaded `kqueue` loop with 2 ms frame coalescing instead of synchronizing a separate PTY/render thread with a 10k-line history ring. On heavy non-CJK `unicode` streams where Gritty falls back to `utf8proc` and FreeType glyph loads, Alacritty edges ahead.
+On Linux/Wayland, run the same suite against [`foot`](https://codeberg.org/dnkl/foot):
+
+```sh
+python3 benchmark/run.py --targets gritty,foot
+```
+
+A quick caveat on why the gap is so large, especially on partial scroll regions: Gritty carries zero scrollback history (delegated to `tmux`), rotates a `uint16_t` row index table instead of moving cells during `DECSTBM` scrolls, scans ASCII with ARM64 NEON, and runs a single-threaded `kqueue` (macOS) or `epoll` (Linux) loop with 2 ms frame coalescing instead of synchronizing a separate PTY/render thread with a 10k-line history ring. On heavy non-CJK `unicode` streams where Gritty falls back to `utf8proc` and FreeType glyph loads, Alacritty edges ahead.
 
 ## Development
 
@@ -218,6 +273,7 @@ src/
 ├── input/           # Key/mouse mapping (xterm + Kitty CSI u + SGR mouse)
 ├── render/          # FreeType2/HarfBuzz FontEngine, BoxDrawingRenderer, Pixman CpuRenderer
 ├── platform/macos/  # Cocoa window, IOSurface pool, kqueue loop, CoreText finder, IME
+├── platform/linux/  # Wayland display/surface, epoll loop, xkb input, IME, clipboard
 └── util/            # Move-only RAII wrappers, base64, formatting
 tests/               # doctest unit tests + real tmux integration suite
 benchmark/           # alacritty/vtebench harness (benchmark/run.py)
@@ -233,7 +289,7 @@ Gritty is a personal experimental project, and all code in this repository was w
 - [`foot-macos`](https://github.com/gobijan/foot-macos) — for sparking the idea behind this project in the first place and serving as an important reference for the macOS client and `IOSurface` presentation layer.
 - [`alacritty`](https://github.com/alacritty/alacritty) and [`vtebench`](https://github.com/alacritty/vtebench) for the throughput benchmark suite and default sizing reference.
 - [`kitty`](https://sw.kovidgoyal.net/kitty/) for the keyboard (`CSI u`) and graphics protocol specifications.
-- Core libraries and tools: Pixman, FreeType, HarfBuzz, utf8proc, libpng, zlib, [`tomlc17`](https://github.com/cktan/tomlc17), and `doctest`.
+- Core libraries and tools: Pixman, FreeType, HarfBuzz, Fontconfig, Wayland, utf8proc, libpng, zlib, [`tomlc17`](https://github.com/cktan/tomlc17), and `doctest`.
 
 ## License
 

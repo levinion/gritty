@@ -1,5 +1,5 @@
 project('gritty', ['cpp', 'c'],
-  version: '2026.12.3',
+  version: '2026.12.3.1',
   default_options: [
     'cpp_std=c++23',
     'c_std=c17',
