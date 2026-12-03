@@ -1,31 +1,35 @@
 #include "core/screen_grid.hpp"
 #include <algorithm>
+#include <array>
 #include <cstring>
-#if defined(__aarch64__) || defined(_M_ARM64)
-#include <arm_neon.h>
-#endif
+#include "util/xsimd_compat.hpp"
 
 namespace gritty::core {
 namespace {
 
 void fill_cells(Cell* dst, size_t count, const Cell& value) noexcept {
+    using B32 = xsimd::batch<uint32_t>;
+    constexpr size_t N = B32::size;
+    constexpr size_t cells_per_store = N / 4;
     if (count < 4) {
         for (size_t i = 0; i < count; ++i) dst[i] = value;
         return;
     }
-#if defined(__aarch64__) || defined(_M_ARM64)
-    const uint32x4_t cp = vdupq_n_u32(static_cast<uint32_t>(value.codepoint));
-    const uint32x4_t fg = vdupq_n_u32(value.fg.value);
-    const uint32x4_t bg = vdupq_n_u32(value.bg.value);
-    const uint32x4_t tail = vdupq_n_u32(cell_tail_word(value));
-    const uint32x4x4_t block{cp, fg, bg, tail};
-    size_t i = 0;
-    for (; i + 4 <= count; i += 4)
-        vst4q_u32(reinterpret_cast<uint32_t*>(dst + i), block);
-    for (; i < count; ++i) dst[i] = value;
-#else
-    for (size_t i = 0; i < count; ++i) dst[i] = value;
-#endif
+    if constexpr (cells_per_store > 0) {
+        std::array<uint32_t, N> pattern{};
+        const uint32_t words[4] = {
+            static_cast<uint32_t>(value.codepoint), value.fg.value,
+            value.bg.value, cell_tail_word(value)
+        };
+        for (size_t k = 0; k < N; ++k) pattern[k] = words[k % 4];
+        const B32 block = B32::load_unaligned(pattern.data());
+        size_t i = 0;
+        for (; i + cells_per_store <= count; i += cells_per_store)
+            block.store_unaligned(reinterpret_cast<uint32_t*>(dst + i));
+        for (; i < count; ++i) dst[i] = value;
+    } else {
+        for (size_t i = 0; i < count; ++i) dst[i] = value;
+    }
 }
 
 [[nodiscard]] inline bool is_pure_blank(const Cell& c) noexcept {

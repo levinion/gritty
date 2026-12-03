@@ -2,9 +2,7 @@
 
 #include <algorithm>
 #include <array>
-#if defined(__aarch64__) || defined(_M_ARM64)
-#include <arm_neon.h>
-#endif
+#include "util/xsimd_compat.hpp"
 
 namespace gritty::util {
 namespace {
@@ -22,16 +20,6 @@ constexpr bool is_whitespace(char c) noexcept {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-constexpr std::array<uint8_t, 64> make_lut(int offset) noexcept {
-    std::array<uint8_t, 64> t{};
-    for (int i = 0; i < 64; ++i) {
-        const int v = value_of(static_cast<char>(offset + i));
-        t[static_cast<size_t>(i)] = v >= 0 ? static_cast<uint8_t>(v + 1) : 0;
-    }
-    return t;
-}
-#endif
 
 } // namespace
 
@@ -73,49 +61,42 @@ std::optional<std::vector<uint8_t>> decode_base64(
     int bits = 0;
     size_t i = 0;
     while (i < input.size()) {
-#if defined(__aarch64__) || defined(_M_ARM64)
-        if (bits == 0 && i + 64 <= input.size() && out.size() + 48 <= max_bytes) {
-            static constexpr auto kLutLo = make_lut(0);
-            static constexpr auto kLutHi = make_lut(64);
-            const uint8x16x4_t tbl_lo = {{
-                vld1q_u8(kLutLo.data()), vld1q_u8(kLutLo.data() + 16),
-                vld1q_u8(kLutLo.data() + 32), vld1q_u8(kLutLo.data() + 48)
-            }};
-            const uint8x16x4_t tbl_hi = {{
-                vld1q_u8(kLutHi.data()), vld1q_u8(kLutHi.data() + 16),
-                vld1q_u8(kLutHi.data() + 32), vld1q_u8(kLutHi.data() + 48)
-            }};
-            const uint8x16_t v64 = vdupq_n_u8(64);
-            const uint8x16_t v1 = vdupq_n_u8(1);
-            while (i + 64 <= input.size() && out.size() + 48 <= max_bytes) {
-                const uint8x16x4_t in = vld4q_u8(
+        using B8 = xsimd::batch<uint8_t>;
+        constexpr size_t N = B8::size;
+        if constexpr (N >= 8) {
+            if (bits == 0 && i + N <= input.size() && out.size() + (N / 4) * 3 <= max_bytes) {
+                const B8 v = B8::load_unaligned(
                     reinterpret_cast<const uint8_t*>(input.data() + i));
-                uint8x16_t p1[4];
-                for (int k = 0; k < 4; ++k) {
-                    p1[k] = vorrq_u8(
-                        vqtbl4q_u8(tbl_lo, in.val[k]),
-                        vqtbl4q_u8(tbl_hi, vsubq_u8(in.val[k], v64)));
+                const auto is_upper = (v >= B8('A')) & (v <= B8('Z'));
+                const auto is_lower = (v >= B8('a')) & (v <= B8('z'));
+                const auto is_digit = (v >= B8('0')) & (v <= B8('9'));
+                const auto is_plus = v == B8('+');
+                const auto is_slash = v == B8('/');
+                const auto valid = is_upper | is_lower | is_digit | is_plus | is_slash;
+                if (xsimd::all(valid)) {
+                    const B8 value = xsimd::select(
+                        is_upper, v - B8('A'),
+                        xsimd::select(
+                            is_lower, v - B8('a') + B8(26),
+                            xsimd::select(
+                                is_digit, v - B8('0') + B8(52),
+                                xsimd::select(is_plus, B8(62), B8(63)))));
+                    std::array<uint8_t, N> values{};
+                    value.store_unaligned(values.data());
+                    for (size_t k = 0; k < N; k += 4) {
+                        const uint32_t word = (static_cast<uint32_t>(values[k]) << 18) |
+                            (static_cast<uint32_t>(values[k + 1]) << 12) |
+                            (static_cast<uint32_t>(values[k + 2]) << 6) |
+                            static_cast<uint32_t>(values[k + 3]);
+                        out.push_back(static_cast<uint8_t>(word >> 16));
+                        out.push_back(static_cast<uint8_t>(word >> 8));
+                        out.push_back(static_cast<uint8_t>(word));
+                    }
+                    i += N;
+                    continue;
                 }
-                const uint8x16_t ok = vminq_u8(
-                    vminq_u8(p1[0], p1[1]), vminq_u8(p1[2], p1[3]));
-                if (vminvq_u8(ok) == 0) break;
-                const uint8x16_t s0 = vsubq_u8(p1[0], v1);
-                const uint8x16_t s1 = vsubq_u8(p1[1], v1);
-                const uint8x16_t s2 = vsubq_u8(p1[2], v1);
-                const uint8x16_t s3 = vsubq_u8(p1[3], v1);
-                const uint8x16x3_t packed = {{
-                    vorrq_u8(vshlq_n_u8(s0, 2), vshrq_n_u8(s1, 4)),
-                    vorrq_u8(vshlq_n_u8(s1, 4), vshrq_n_u8(s2, 2)),
-                    vorrq_u8(vshlq_n_u8(s2, 6), s3),
-                }};
-                const size_t pos = out.size();
-                out.resize(pos + 48);
-                vst3q_u8(out.data() + pos, packed);
-                i += 64;
             }
-            if (i >= input.size()) break;
         }
-#endif
         const char c = input[i++];
         if (c == '=') break; // Padding: the remainder carries no data.
         const int value = value_of(c);

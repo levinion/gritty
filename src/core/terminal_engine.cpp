@@ -1,9 +1,8 @@
 #include "core/terminal_engine.hpp"
 #include <utf8proc.h>
 #include <algorithm>
-#if defined(__aarch64__) || defined(_M_ARM64)
-#include <arm_neon.h>
-#endif
+#include <array>
+#include "util/xsimd_compat.hpp"
 
 namespace gritty::core {
 namespace {
@@ -463,31 +462,80 @@ void TerminalEngine::print_ascii_run(std::string_view ascii) {
         auto* cells = row.cells.data();
         int dirty_min = cols_, dirty_max = -1;
         size_t i = 0;
-#if defined(__aarch64__) || defined(_M_ARM64)
-        const uint32x4_t v_fg = vdupq_n_u32(base.fg.value);
-        const uint32x4_t v_bg = vdupq_n_u32(base.bg.value);
-        const uint32x4_t v_tail = vdupq_n_u32(cell_tail_word(base));
-        for (; i + 4 <= chunk; i += 4) {
-            const uint32_t cps[4] = {
-                static_cast<unsigned char>(ascii[offset + i]),
-                static_cast<unsigned char>(ascii[offset + i + 1]),
-                static_cast<unsigned char>(ascii[offset + i + 2]),
-                static_cast<unsigned char>(ascii[offset + i + 3]),
-            };
-            const uint32x4_t v_cp = vld1q_u32(cps);
-            auto* raw = reinterpret_cast<uint32_t*>(cells + start + i);
-            const uint32x4x4_t existing = vld4q_u32(raw);
-            uint32x4_t equal = vceqq_u32(v_cp, existing.val[0]);
-            equal = vandq_u32(equal, vceqq_u32(v_fg, existing.val[1]));
-            equal = vandq_u32(equal, vceqq_u32(v_bg, existing.val[2]));
-            equal = vandq_u32(equal, vceqq_u32(v_tail, existing.val[3]));
-            if (vminvq_u32(equal) != 0) continue;
-            const uint32x4x4_t write{v_cp, v_fg, v_bg, v_tail};
-            vst4q_u32(raw, write);
-            dirty_min = std::min(dirty_min, start + static_cast<int>(i));
-            dirty_max = std::max(dirty_max, start + static_cast<int>(i + 3));
-        }
+        using B32 = xsimd::batch<uint32_t>;
+        constexpr size_t N = B32::size;
+        if constexpr (N >= 2 && N % 4 == 0) {
+            const B32 v_fg(base.fg.value);
+            const B32 v_bg(base.bg.value);
+            const B32 v_tail(cell_tail_word(base));
+#if XSIMD_VERSION_MAJOR >= 13
+            // A 4-lane batch holds exactly one Cell. Larger AVX2/AVX-512
+            // batches span multiple Cells, so use the vectorized gather below
+            // instead of a square transpose there.
+            if constexpr (N == 4) {
+                for (; i + N <= chunk; i += N) {
+                    std::array<uint32_t, N> cps{};
+                    std::array<B32, N> matrix{};
+                    for (size_t k = 0; k < N; ++k) {
+                        cps[k] = static_cast<unsigned char>(ascii[offset + i + k]);
+                        matrix[k] = B32::load_unaligned(
+                            reinterpret_cast<const uint32_t*>(cells + start + i + k));
+                    }
+                    xsimd::transpose(matrix.data(), matrix.data() + N);
+                    const B32 v_cp = B32::load_unaligned(cps.data());
+                    auto equal = v_cp == matrix[0];
+                    equal = equal & (v_fg == matrix[1]);
+                    equal = equal & (v_bg == matrix[2]);
+                    equal = equal & (v_tail == matrix[3]);
+                    if (xsimd::all(equal)) continue;
+                    std::array<B32, N> write{};
+                    write[0] = v_cp;
+                    write[1] = v_fg;
+                    write[2] = v_bg;
+                    write[3] = v_tail;
+                    xsimd::transpose(write.data(), write.data() + N);
+                    for (size_t k = 0; k < N; ++k)
+                        write[k].store_unaligned(
+                            reinterpret_cast<uint32_t*>(cells + start + i + k));
+                    dirty_min = std::min(dirty_min, start + static_cast<int>(i));
+                    dirty_max = std::max(dirty_max, start + static_cast<int>(i + N - 1));
+                }
+            } else
 #endif
+            {
+                // xsimd 12 and older lack a portable transpose; AVX2 batches
+                // span multiple Cells. Keep the vectorized comparison and use
+                // scalar AoS loads/stores.
+                std::array<uint32_t, N> cps{};
+                std::array<uint32_t, N> olds{};
+                std::array<uint32_t, N> fgs{};
+                std::array<uint32_t, N> bgs{};
+                std::array<uint32_t, N> tails{};
+                for (; i + N <= chunk; i += N) {
+                    for (size_t k = 0; k < N; ++k) {
+                        cps[k] = static_cast<unsigned char>(ascii[offset + i + k]);
+                        const Cell& existing = cells[start + i + k];
+                        olds[k] = static_cast<uint32_t>(existing.codepoint);
+                        fgs[k] = existing.fg.value;
+                        bgs[k] = existing.bg.value;
+                        tails[k] = cell_tail_word(existing);
+                    }
+                    const B32 v_cp = B32::load_unaligned(cps.data());
+                    auto equal = v_cp == B32::load_unaligned(olds.data());
+                    equal = equal & (v_fg == B32::load_unaligned(fgs.data()));
+                    equal = equal & (v_bg == B32::load_unaligned(bgs.data()));
+                    equal = equal & (v_tail == B32::load_unaligned(tails.data()));
+                    if (xsimd::all(equal)) continue;
+                    for (size_t k = 0; k < N; ++k) {
+                        Cell updated = base;
+                        updated.codepoint = cps[k];
+                        cells[start + i + k] = updated;
+                    }
+                    dirty_min = std::min(dirty_min, start + static_cast<int>(i));
+                    dirty_max = std::max(dirty_max, start + static_cast<int>(i + N - 1));
+                }
+            }
+        }
         for (; i < chunk; ++i) {
             base.codepoint = static_cast<unsigned char>(ascii[offset + i]);
             const int col = start + static_cast<int>(i);

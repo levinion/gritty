@@ -32,7 +32,7 @@ TEST_CASE("PixmanImage RAII operations") {
     CHECK(img.data() != nullptr);
 }
 
-TEST_CASE("NEON Base64 decoder matches scalar round-trips across boundaries and error modes") {
+TEST_CASE("xsimd Base64 decoder matches scalar round-trips across boundaries and error modes") {
     for (size_t len = 0; len <= 300; ++len) {
         std::string raw(len, '\0');
         for (size_t i = 0; i < len; ++i) raw[i] = static_cast<char>((i * 73 + 19) & 0xff);
@@ -64,7 +64,7 @@ TEST_CASE("NEON Base64 decoder matches scalar round-trips across boundaries and 
     REQUIRE(relaxed.has_value());
     CHECK(std::string(reinterpret_cast<const char*>(relaxed->data()), relaxed->size()) == payload);
 
-    // max_bytes enforcement works with NEON + tail boundaries.
+    // max_bytes enforcement works with the vector path and tail boundaries.
     CHECK_FALSE(decode_base64(valid, Base64Mode::Strict, payload.size() - 1).has_value());
     CHECK(decode_base64(valid, Base64Mode::Strict, payload.size()).has_value());
 }

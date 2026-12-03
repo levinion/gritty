@@ -3,11 +3,10 @@
 #include FT_OUTLINE_H
 #include FT_SYNTHESIS_H
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
-#if defined(__aarch64__) || defined(_M_ARM64)
-#include <arm_neon.h>
-#endif
+#include "util/xsimd_compat.hpp"
 
 namespace gritty::render {
 namespace {
@@ -580,15 +579,29 @@ const CachedGlyph* FontEngine::rasterize_glyph(uint16_t face_idx, uint32_t glyph
             const uint8_t* src_row = bitmap.buffer + y * bitmap.pitch;
             uint32_t* dst_row = dst + y * dst_stride;
             int x = 0;
-#if defined(__aarch64__) || defined(_M_ARM64)
-            auto* dst_u8 = reinterpret_cast<uint8_t*>(dst_row);
-            for (; x + 8 <= pixel_width; x += 8) {
-                const uint8x8x3_t rgb = vld3_u8(src_row + x * 3);
-                const uint8x8_t a = vmax_u8(vmax_u8(rgb.val[0], rgb.val[1]), rgb.val[2]);
-                const uint8x8x4_t bgra = {{rgb.val[2], rgb.val[1], rgb.val[0], a}};
-                vst4_u8(dst_u8 + x * 4, bgra);
+            using B8 = xsimd::batch<uint8_t>;
+            constexpr size_t N = B8::size;
+            if constexpr (N >= 8) {
+                for (; x + static_cast<int>(N) <= pixel_width; x += static_cast<int>(N)) {
+                    std::array<uint8_t, N> r{}, g{}, b{};
+                    for (size_t k = 0; k < N; ++k) {
+                        r[k] = src_row[(x + static_cast<int>(k)) * 3 + 0];
+                        g[k] = src_row[(x + static_cast<int>(k)) * 3 + 1];
+                        b[k] = src_row[(x + static_cast<int>(k)) * 3 + 2];
+                    }
+                    const B8 va = xsimd::max(
+                        xsimd::max(B8::load_unaligned(r.data()), B8::load_unaligned(g.data())),
+                        B8::load_unaligned(b.data()));
+                    std::array<uint8_t, N> a{};
+                    va.store_unaligned(a.data());
+                    for (size_t k = 0; k < N; ++k) {
+                        dst_row[x + static_cast<int>(k)] =
+                            (static_cast<uint32_t>(a[k]) << 24) |
+                            (static_cast<uint32_t>(r[k]) << 16) |
+                            (static_cast<uint32_t>(g[k]) << 8) | b[k];
+                    }
+                }
             }
-#endif
             for (; x < pixel_width; ++x) {
                 uint8_t r = src_row[x * 3 + 0];
                 uint8_t g = src_row[x * 3 + 1];

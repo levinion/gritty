@@ -1,44 +1,47 @@
 #include "core/vt_parser.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <span>
-#if defined(__aarch64__) || defined(_M_ARM64)
-#include <arm_neon.h>
-#endif
+#include "util/xsimd_compat.hpp"
 
 namespace gritty::core {
 namespace {
 
-// SWAR test for eight bytes in [0x20, 0x7e]. A byte is printable ASCII when
-// it has no high bit, is >= 0x20 (no borrow from 0x20) and < 0x7f (borrow from
-// 0x7f). Returns the length of the leading printable run.
+// Returns the length of the leading printable ASCII run. xsimd supplies the
+// same byte-wise range test on NEON, SSE2/SSSE3, AVX2 and scalar targets.
 size_t printable_ascii_run(const uint8_t* data, size_t length) {
+    using B8 = xsimd::batch<uint8_t>;
+    constexpr size_t N = B8::size;
+    constexpr uint8_t kFloor = 0x20;
+    constexpr uint8_t kBadLimit = 0x5f;
     constexpr uint64_t msb = 0x8080808080808080ull;
     constexpr uint64_t low = 0x2020202020202020ull;
     constexpr uint64_t high = 0x7f7f7f7f7f7f7full;
     size_t i = 0;
-#if defined(__aarch64__) || defined(_M_ARM64)
-    const uint8x16_t floor = vdupq_n_u8(0x20);
-    const uint8x16_t bad_limit = vdupq_n_u8(0x5f);
-    for (; i + 32 <= length; i += 32) {
-        const uint8x16_t v0 = vld1q_u8(data + i);
-        const uint8x16_t v1 = vld1q_u8(data + i + 16);
-        const uint8x16_t d0 = vsubq_u8(v0, floor);
-        const uint8x16_t d1 = vsubq_u8(v1, floor);
-        if (vmaxvq_u8(vorrq_u8(d0, d1)) < 0x5f) continue;
-
-        const uint8x16_t bad0 = vcgeq_u8(d0, bad_limit);
-        const uint8x16_t bad1 = vcgeq_u8(d1, bad_limit);
-        const uint8x8_t packed0 = vshrn_n_u16(vreinterpretq_u16_u8(bad0), 4);
-        const uint8x8_t packed1 = vshrn_n_u16(vreinterpretq_u16_u8(bad1), 4);
-        uint64_t bits0 = 0, bits1 = 0;
-        std::memcpy(&bits0, &packed0, sizeof(bits0));
-        std::memcpy(&bits1, &packed1, sizeof(bits1));
-        if (bits0 != 0) return i + (static_cast<size_t>(__builtin_ctzll(bits0)) >> 2);
-        return i + 16 + (static_cast<size_t>(__builtin_ctzll(bits1)) >> 2);
+    if constexpr (N >= 8) {
+        const B8 floor(kFloor);
+        const B8 bad_limit(kBadLimit);
+        for (; i + 2 * N <= length; i += 2 * N) {
+            const B8 v0 = B8::load_unaligned(data + i);
+            const B8 v1 = B8::load_unaligned(data + i + N);
+            const B8 d0 = v0 - floor;
+            const B8 d1 = v1 - floor;
+            if (xsimd::all(xsimd::max(d0, d1) < bad_limit)) continue;
+            const auto bad0 = d0 >= bad_limit;
+            const auto bad1 = d1 >= bad_limit;
+            const uint64_t bits0 = bad0.mask();
+            if (bits0 != 0) return i + static_cast<size_t>(std::countr_zero(bits0));
+            return i + N + static_cast<size_t>(std::countr_zero(bad1.mask()));
+        }
+        for (; i + N <= length; i += N) {
+            const B8 d = B8::load_unaligned(data + i) - floor;
+            if (xsimd::all(d < bad_limit)) continue;
+            return i + static_cast<size_t>(std::countr_zero((d >= bad_limit).mask()));
+        }
     }
-#endif
+    // SWAR tail for eight bytes. This also keeps short inputs cheap.
     while (i + 8 <= length) {
         uint64_t word = 0;
         std::memcpy(&word, data + i, sizeof(word));
@@ -82,25 +85,30 @@ WideRun common_wide_run(const uint8_t* data, size_t length, char32_t* out, size_
 
 // Returns the length of a payload run containing no terminal control byte.
 size_t string_payload_run(const uint8_t* data, size_t length, bool osc) {
+    using B8 = xsimd::batch<uint8_t>;
+    constexpr size_t N = B8::size;
     size_t i = 0;
-#if defined(__aarch64__) || defined(_M_ARM64)
-    const uint8x16_t esc = vdupq_n_u8(0x1b);
-    const uint8x16_t can = vdupq_n_u8(0x18);
-    const uint8x16_t sub = vdupq_n_u8(0x1a);
-    const uint8x16_t bel = vdupq_n_u8(0x07);
-    const uint8x16_t st = vdupq_n_u8(0x9c);
-    for (; i + 16 <= length; i += 16) {
-        const uint8x16_t v = vld1q_u8(data + i);
-        uint8x16_t bad = vorrq_u8(vceqq_u8(v, esc), vorrq_u8(vceqq_u8(v, can), vceqq_u8(v, sub)));
-        bad = vorrq_u8(bad, vceqq_u8(v, st)); // Single-byte ST.
-        if (osc) bad = vorrq_u8(bad, vceqq_u8(v, bel));
-        if (vmaxvq_u8(bad) == 0) continue;
-        const uint8x8_t packed = vshrn_n_u16(vreinterpretq_u16_u8(bad), 4);
-        uint64_t bits = 0;
-        std::memcpy(&bits, &packed, sizeof(bits));
-        return i + (static_cast<size_t>(__builtin_ctzll(bits)) >> 2);
+    if constexpr (N >= 8) {
+        const B8 esc(0x1b), can(0x18), sub(0x1a), bel(0x07), st(0x9c);
+        auto has_control = [&](const B8& v) {
+            auto bad = (v == esc) | (v == can) | (v == sub) | (v == st);
+            if (osc) bad = bad | (v == bel);
+            return bad;
+        };
+        for (; i + 2 * N <= length; i += 2 * N) {
+            const auto bad0 = has_control(B8::load_unaligned(data + i));
+            const auto bad1 = has_control(B8::load_unaligned(data + i + N));
+            if (!xsimd::any(bad0 | bad1)) continue;
+            const uint64_t bits0 = bad0.mask();
+            if (bits0 != 0) return i + static_cast<size_t>(std::countr_zero(bits0));
+            return i + N + static_cast<size_t>(std::countr_zero(bad1.mask()));
+        }
+        for (; i + N <= length; i += N) {
+            const auto bad = has_control(B8::load_unaligned(data + i));
+            if (!xsimd::any(bad)) continue;
+            return i + static_cast<size_t>(std::countr_zero(bad.mask()));
+        }
     }
-#endif
     while (i < length) {
         const uint8_t byte = data[i];
         if (byte == 0x1b || byte == 0x18 || byte == 0x1a || byte == 0x9c ||

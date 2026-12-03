@@ -64,7 +64,7 @@ struct CellAttributes {
 };
 
 // Exactly four 32-bit words: [codepoint, fg, bg, attrs|extra_idx]. This layout
-// is required by the NEON vld4q_u32/vst4q_u32 grid write path.
+// is required by the 128-bit SIMD grid write path.
 struct Cell {
     char32_t codepoint{' '};
     Color fg{Color::make_default()};
