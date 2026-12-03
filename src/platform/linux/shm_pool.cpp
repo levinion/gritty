@@ -43,6 +43,14 @@ struct Statistics {
     std::atomic_size_t frames{0};
 };
 
+// Shared with Storage objects, which may outlive the pool through a retained
+// Pixman reference. ~Impl() flips alive and drops the callback before the pool
+// is gone, so a late release never dereferences a destroyed WaylandSurface.
+struct ReleaseHook {
+    std::atomic<bool> alive{true};
+    std::function<void()> callback;
+};
+
 // Owned by the Pixman image's destroy callback, so a raw pixman_image_ref()
 // keeps both the mapping and the wl_buffer alive past resize and pool
 // destruction. busy is updated by the wl_buffer.release event.
@@ -51,11 +59,14 @@ struct Storage {
     size_t bytes{0};
     wl_buffer* buffer{nullptr};
     std::shared_ptr<Statistics> statistics;
+    std::shared_ptr<ReleaseHook> release_hook;
     std::atomic<bool> busy{false};
     bool opaque{false};
 
-    Storage(void* pixels, size_t length, std::shared_ptr<Statistics> stats, bool is_opaque)
-        : data(pixels), bytes(length), statistics(std::move(stats)), opaque(is_opaque) {
+    Storage(void* pixels, size_t length, std::shared_ptr<Statistics> stats,
+            std::shared_ptr<ReleaseHook> hook, bool is_opaque)
+        : data(pixels), bytes(length), statistics(std::move(stats)),
+          release_hook(std::move(hook)), opaque(is_opaque) {
         const size_t live =
             statistics->bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
         statistics->frames.fetch_add(1, std::memory_order_relaxed);
@@ -83,7 +94,15 @@ struct Storage {
 };
 
 void buffer_release(void* data, wl_buffer* /*buffer*/) noexcept {
-    static_cast<Storage*>(data)->busy.store(false, std::memory_order_relaxed);
+    auto* storage = static_cast<Storage*>(data);
+    storage->busy.store(false, std::memory_order_relaxed);
+
+    // Copy the callback: it may tear down the pool (and therefore Storage)
+    // while we are still inside this listener.
+    const std::shared_ptr<ReleaseHook> hook = storage->release_hook;
+    if (!hook || !hook->alive.load(std::memory_order_relaxed)) return;
+    const std::function<void()> callback = hook->callback;
+    if (callback) callback();
 }
 
 const wl_buffer_listener kBufferListener = {
@@ -151,11 +170,25 @@ struct ShmBufferPool::Impl {
     bool drawing{false};
     bool prepared{false};
     std::shared_ptr<Statistics> statistics{std::make_shared<Statistics>()};
+    std::shared_ptr<ReleaseHook> release_hook{std::make_shared<ReleaseHook>()};
     std::vector<std::shared_ptr<Frame>> frames;
     std::shared_ptr<Frame> current;
     std::shared_ptr<Frame> displayed;
 
     Impl() { frames.reserve(max_frames); }
+    ~Impl() {
+        if (release_hook) {
+            release_hook->alive.store(false, std::memory_order_relaxed);
+            release_hook->callback = {};
+        }
+    }
+
+    void notify_release() {
+        const std::shared_ptr<ReleaseHook> hook = release_hook;
+        if (!hook || !hook->alive.load(std::memory_order_relaxed)) return;
+        const std::function<void()> callback = hook->callback;
+        if (callback) callback();
+    }
 
     void prune(bool idle) {
         std::erase_if(frames, [&](const auto& frame) {
@@ -193,8 +226,8 @@ struct ShmBufferPool::Impl {
             nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
         if (data == MAP_FAILED) return {};
 
-        auto storage =
-            std::make_unique<Storage>(data, bytes, statistics, opaque);
+        auto storage = std::make_unique<Storage>(
+            data, bytes, statistics, release_hook, opaque);
 
         if (has_shm) {
             wl_shm_pool* pool = wl_shm_create_pool(
@@ -271,6 +304,10 @@ void ShmBufferPool::set_shm(wl_shm* shm) noexcept {
         p.displayed.reset();
         p.prune(true);
     }
+}
+
+void ShmBufferPool::set_release_callback(std::function<void()> cb) {
+    impl_->release_hook->callback = std::move(cb);
 }
 
 void ShmBufferPool::set_opaque(bool opaque) {
@@ -435,19 +472,26 @@ void ShmBufferPool::did_present(const util::PixmanRegion* damage) {
 
 void ShmBufferPool::on_buffer_release(wl_buffer* buffer) {
     if (!buffer) return;
+    bool cleared = false;
     for (const auto& frame : impl_->frames) {
         if (frame->storage && frame->storage->buffer == buffer) {
-            frame->storage->busy.store(false, std::memory_order_relaxed);
+            if (frame->storage->busy.exchange(false, std::memory_order_relaxed)) {
+                cleared = true;
+            }
         }
     }
+    if (cleared) impl_->notify_release();
 }
 
 void ShmBufferPool::release_all_for_test() {
+    bool cleared = false;
     for (const auto& frame : impl_->frames) {
-        if (frame->storage) {
-            frame->storage->busy.store(false, std::memory_order_relaxed);
+        if (frame->storage &&
+            frame->storage->busy.exchange(false, std::memory_order_relaxed)) {
+            cleared = true;
         }
     }
+    if (cleared) impl_->notify_release();
 }
 
 void ShmBufferPool::detach_displayed() {

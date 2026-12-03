@@ -23,15 +23,38 @@
 #include "util/heap_trim.hpp"
 
 #if defined(PLATFORM_MACOS)
-#include "platform/macos/cocoa_surface.hpp"
-#include "platform/macos/kqueue_loop.hpp"
-#include "platform/macos/ct_discovery.hpp"
 #include "platform/macos/clipboard.hpp"
+#include "platform/macos/cocoa_surface.hpp"
+#include "platform/macos/ct_discovery.hpp"
+#include "platform/macos/kqueue_loop.hpp"
+#elif defined(PLATFORM_LINUX)
+#include "platform/linux/epoll_loop.hpp"
+#include "platform/linux/fc_discovery.hpp"
+#include "platform/linux/wayland_display.hpp"
+#include "platform/linux/wayland_surface.hpp"
 #endif
 
 using namespace gritty;
 
 namespace {
+
+#if defined(PLATFORM_MACOS)
+using PlatformLoop = platform::macos::KqueueRunLoop;
+using PlatformSurface = platform::macos::CocoaLayerSurface;
+using PlatformFontFinder = platform::macos::CoreTextFinder;
+#elif defined(PLATFORM_LINUX)
+using PlatformLoop = platform::wayland::EpollRunLoop;
+using PlatformSurface = platform::wayland::WaylandSurface;
+using PlatformFontFinder = platform::wayland::FontconfigFinder;
+#endif
+
+using PlatformZoomAction = PlatformSurface::ZoomAction;
+
+class NullClipboard final : public platform::IClipboard {
+public:
+    void copy_text(std::string_view) override {}
+    std::string paste_text() override { return {}; }
+};
 
 std::string find_default_config() {
     std::error_code ec;
@@ -54,7 +77,7 @@ std::string find_default_config() {
     return "";
 }
 
-[[maybe_unused]] std::string resolve_home_dir() {
+std::string resolve_home_dir() {
     const char* env_home = std::getenv("HOME");
     if (env_home && *env_home) return std::string(env_home);
     if (const passwd* pw = ::getpwuid(::getuid()); pw && pw->pw_dir && *pw->pw_dir) {
@@ -63,7 +86,7 @@ std::string find_default_config() {
     return {};
 }
 
-[[maybe_unused]] std::string absolutize_path(std::string_view raw, const std::string& base_dir) {
+std::string absolutize_path(std::string_view raw, const std::string& base_dir) {
     if (raw.empty()) return {};
     std::filesystem::path p(raw);
     if (p.is_absolute() || base_dir.empty()) return p.lexically_normal().string();
@@ -79,7 +102,7 @@ struct PreparedWindowConfig {
     std::string resolved_cwd;
 };
 
-[[maybe_unused]] std::expected<PreparedWindowConfig, std::string> prepare_window_config(
+std::expected<PreparedWindowConfig, std::string> prepare_window_config(
     const platform::LaunchRequest& req,
     const std::string& home_dir
 ) {
@@ -143,26 +166,40 @@ struct PreparedWindowConfig {
     return out;
 }
 
-#if defined(PLATFORM_MACOS)
-
-// Coordinates independent windows, deferred close teardown, and Cmd+Q confirmation
-// under a single application run loop.
+// Coordinates independent windows, deferred close teardown, and quit
+// confirmation under the platform event loop.
 class AppController final {
 public:
+#if defined(PLATFORM_LINUX)
+    AppController(
+        platform::SingleInstanceServer* server,
+        std::string home_dir,
+        platform::wayland::WaylandDisplay& display
+    )
+        : server_(server), home_dir_(std::move(home_dir)), display_(&display) {}
+#else
     AppController(platform::SingleInstanceServer* server, std::string home_dir)
         : server_(server), home_dir_(std::move(home_dir)) {}
+#endif
 
     ~AppController() {
         cancel_quit_timer();
         if (server_) server_->stop();
         windows_.clear();
+#if defined(PLATFORM_LINUX)
+        if (display_) {
+            display_->set_disconnect_callback({});
+            display_->detach();
+        }
+#elif defined(PLATFORM_MACOS)
         platform::macos::shutdown_cocoa_application();
+#endif
     }
 
     AppController(const AppController&) = delete;
     AppController& operator=(const AppController&) = delete;
 
-    platform::macos::KqueueRunLoop& loop() noexcept { return loop_; }
+    PlatformLoop& loop() noexcept { return loop_; }
 
     std::expected<void, std::string> open_window(const platform::LaunchRequest& req) {
         auto prepared = prepare_window_config(req, home_dir_);
@@ -177,8 +214,10 @@ public:
             resolved_font_path = match->path;
             resolved_postscript = match->postscript_name;
         } else {
+#if defined(PLATFORM_MACOS)
             for (const char* family : {"Menlo", "Monaco"}) {
-                if (auto fallback = font_discovery_.find_font(platform::FontPattern{.family = family})) {
+                if (auto fallback = font_discovery_.find_font(
+                        platform::FontPattern{.family = family})) {
                     resolved_family = family;
                     resolved_font_path = fallback->path;
                     resolved_postscript = fallback->postscript_name;
@@ -195,6 +234,17 @@ public:
                     resolved_font_path = "/System/Library/Fonts/Monaco.ttf";
                 }
             }
+#elif defined(PLATFORM_LINUX)
+            if (auto fallback = font_discovery_.find_font(
+                    platform::FontPattern{.family = "monospace"})) {
+                resolved_family = "monospace";
+                resolved_font_path = fallback->path;
+                resolved_postscript = fallback->postscript_name;
+            }
+            if (resolved_font_path.empty()) {
+                return std::unexpected("No suitable monospace font found (fontconfig).");
+            }
+#endif
         }
 
         core::SessionConfig sess_cfg{
@@ -224,9 +274,19 @@ public:
             .hold_on_exit = req.hold,
         };
 
-        auto surface = std::make_unique<platform::macos::CocoaLayerSurface>(0, 0);
+#if defined(PLATFORM_MACOS)
+        auto surface = std::make_unique<PlatformSurface>(0, 0);
         auto clipboard = std::make_unique<platform::macos::PasteboardClipboard>();
-        platform::macos::CocoaLayerSurface* surf_ptr = surface.get();
+#elif defined(PLATFORM_LINUX)
+        auto surface = std::make_unique<PlatformSurface>(*display_, 0, 0);
+        auto clipboard = std::make_unique<NullClipboard>();
+#endif
+        PlatformSurface* surf_ptr = surface.get();
+#if defined(PLATFORM_LINUX)
+        if (!surf_ptr->valid()) {
+            return std::unexpected("Failed to create the window surface.");
+        }
+#endif
 
         auto session = std::make_unique<core::TerminalSession>(
             sess_cfg,
@@ -246,10 +306,9 @@ public:
         surf_ptr->set_quit_request_callback([this, id] { handle_quit_request(id); });
         surf_ptr->set_new_window_callback([this] { (void)open_default_window(); });
         surf_ptr->set_activity_callback([this] { disarm_quit_confirm(); });
-        surf_ptr->set_zoom_callback([sess_ptr](platform::macos::CocoaLayerSurface::ZoomAction action) {
-            using Zoom = platform::macos::CocoaLayerSurface::ZoomAction;
-            if (action == Zoom::In) (void)sess_ptr->zoom_in();
-            else if (action == Zoom::Out) (void)sess_ptr->zoom_out();
+        surf_ptr->set_zoom_callback([sess_ptr](PlatformZoomAction action) {
+            if (action == PlatformZoomAction::In) (void)sess_ptr->zoom_in();
+            else if (action == PlatformZoomAction::Out) (void)sess_ptr->zoom_out();
             else (void)sess_ptr->reset_zoom();
         });
         surf_ptr->set_focus_callback([this, id, sess_ptr](bool focused) {
@@ -258,7 +317,11 @@ public:
         });
 
         surf_ptr->set_decorations(cfg->window.decorations);
+#if defined(PLATFORM_MACOS)
         surf_ptr->set_initial_position(cfg->window.position);
+#elif defined(PLATFORM_LINUX)
+        surf_ptr->set_app_id(cfg->main.app_id);
+#endif
         surf_ptr->set_startup_mode(cfg->window.startup_mode);
         surf_ptr->show_window(cfg->main.title);
         session->render_frame(true);
@@ -326,9 +389,14 @@ public:
             }
         }
         banner_window_id_ = target->id;
+#if defined(PLATFORM_MACOS)
         std::string msg = " Press Cmd+Q again to quit ";
+#else
+        std::string msg = " Press Ctrl+Shift+Q again to quit ";
+#endif
         if (windows_.size() > 1) {
-            msg = " Press Cmd+Q again to quit (" + std::to_string(windows_.size()) + " windows) ";
+            msg = std::string(msg.substr(0, msg.size() - 1)) + " (" +
+                std::to_string(windows_.size()) + " windows) ";
         }
         target->session->set_status_banner(msg);
         target->surface->focus_window();
@@ -354,6 +422,12 @@ public:
         }
     }
 
+    void on_display_disconnect() {
+        if (quitting_) return;
+        std::cerr << "gritty: Wayland display disconnected\n";
+        schedule_quit_all();
+    }
+
     void disarm_quit_confirm() {
         const bool had_banner = banner_window_id_ != 0;
         const bool was_armed = quit_guard_.armed();
@@ -370,7 +444,7 @@ private:
     struct WindowEntry {
         uint64_t id{0};
         config::QuitConfirmation confirm_quit{config::QuitConfirmation::Needed};
-        platform::macos::CocoaLayerSurface* surface{nullptr};
+        PlatformSurface* surface{nullptr};
         std::unique_ptr<core::TerminalSession> session;
     };
 
@@ -400,7 +474,6 @@ private:
     }
 
     void schedule_close(uint64_t id) {
-        // Defer teardown out of active PTY/AppKit callbacks.
         if (quitting_) return;
         if (std::find(pending_close_ids_.begin(), pending_close_ids_.end(), id) ==
             pending_close_ids_.end()) {
@@ -458,8 +531,11 @@ private:
 
     platform::SingleInstanceServer* server_{nullptr};
     std::string home_dir_;
-    platform::macos::KqueueRunLoop loop_;
-    platform::macos::CoreTextFinder font_discovery_;
+    PlatformLoop loop_;
+    PlatformFontFinder font_discovery_;
+#if defined(PLATFORM_LINUX)
+    platform::wayland::WaylandDisplay* display_{nullptr};
+#endif
     std::vector<std::unique_ptr<WindowEntry>> windows_;
     core::QuitConfirmGuard quit_guard_;
     uint64_t next_window_id_{1};
@@ -470,8 +546,6 @@ private:
     bool quit_scheduled_{false};
     bool quitting_{false};
 };
-
-#endif
 
 } // namespace
 
@@ -493,7 +567,6 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-#if defined(PLATFORM_MACOS)
     std::error_code cwd_ec;
     const std::string inherited_cwd = std::filesystem::current_path(cwd_ec).string();
     const std::string home_dir = resolve_home_dir();
@@ -519,8 +592,8 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Resolve/forward before NSApplication init so secondary launches exit
-    // cleanly without creating an extra Dock icon.
+    // Resolve/forward before creating the application window so secondary
+    // launches open a window in the primary instance and exit cleanly.
     platform::SingleInstanceServer server;
     platform::SingleInstanceServer* active_server = nullptr;
     if (!cli.standalone) {
@@ -543,6 +616,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
+#if defined(PLATFORM_MACOS)
     AppController controller(active_server, home_dir);
     platform::macos::initialize_cocoa_application({
         .on_reopen_no_windows = [&controller] { controller.handle_reopen(); },
@@ -552,6 +626,19 @@ int main(int argc, char* argv[]) {
         },
         .on_quit_requested = [&controller] { controller.handle_quit_request(0); },
     });
+#elif defined(PLATFORM_LINUX)
+    platform::wayland::WaylandDisplay display;
+    if (!display.connect()) {
+        std::cerr << "gritty: failed to connect to the Wayland display "
+                     "(check WAYLAND_DISPLAY / XDG_RUNTIME_DIR)\n";
+        return 1;
+    }
+    AppController controller(active_server, home_dir, display);
+    display.set_disconnect_callback([&controller] {
+        controller.on_display_disconnect();
+    });
+    display.attach(controller.loop());
+#endif
 
     if (active_server) {
         active_server->attach(controller.loop(),
@@ -572,8 +659,4 @@ int main(int argc, char* argv[]) {
     std::cout << "Gritty Terminal running.\n";
     controller.loop().run();
     return 0;
-#else
-    std::cerr << "Linux window backend is not implemented yet.\n";
-    return 1;
-#endif
 }

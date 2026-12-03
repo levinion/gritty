@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <pixman.h>
 
@@ -32,6 +33,9 @@ public:
     ShmBufferPool& operator=(const ShmBufferPool&) = delete;
 
     void set_shm(wl_shm* shm) noexcept;
+    // Invoked after a wl_buffer release (or the headless test hook) clears a
+    // busy flag. Lets WaylandSurface retry rendering after backpressure.
+    void set_release_callback(std::function<void()> cb);
     void set_opaque(bool opaque);
     [[nodiscard]] bool opaque() const noexcept;
 
