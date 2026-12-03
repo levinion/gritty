@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-2026.12.3.1}"
+VERSION="${1:-2026.12.3.2}"
 BIN_PATH="${2:-build/release/src/gritty}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
