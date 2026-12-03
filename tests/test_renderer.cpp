@@ -602,6 +602,79 @@ TEST_CASE("Batched glyph compositing is pixel-identical to per-glyph drawing") {
         REQUIRE(batched.data()[i] == single.data()[i]);
 }
 
+TEST_CASE("A8 opaque blend is byte-exact with Pixman OVER on clipped and unclipped targets") {
+    constexpr uint32_t fg = 0xffabcdefu;
+    for (int width = 1; width <= 33; ++width) {
+        constexpr int height = 3;
+        constexpr int dst_x = 3;
+        constexpr int dst_y = 2;
+        const int target_w = dst_x + width + 4;
+        const int target_h = dst_y + height + 3;
+        for (int variant = 0; variant < 2; ++variant) {
+            for (int mask_value = 0; mask_value < 256; ++mask_value) {
+                gritty::util::PixmanImage direct(pixman_image_create_bits(
+                    PIXMAN_a8r8g8b8, target_w, target_h, nullptr, target_w * 4));
+                gritty::util::PixmanImage reference(pixman_image_create_bits(
+                    PIXMAN_a8r8g8b8, target_w, target_h, nullptr, target_w * 4));
+                gritty::util::PixmanImage mask(pixman_image_create_bits(
+                    PIXMAN_a8, width, height, nullptr, width));
+                REQUIRE(direct.valid());
+                REQUIRE(reference.valid());
+                REQUIRE(mask.valid());
+                const uint8_t mask_byte = static_cast<uint8_t>(mask_value);
+                for (int y = 0; y < height; ++y) {
+                    auto* row = reinterpret_cast<uint8_t*>(mask.data()) + y * mask.stride();
+                    std::memset(row, mask_byte, static_cast<size_t>(width));
+                }
+                for (int y = 0; y < target_h; ++y) {
+                    for (int x = 0; x < target_w; ++x) {
+                        const uint32_t a = variant == 0 ? 255u : static_cast<uint32_t>(32 + (x * 17 + y * 29) % 224);
+                        const uint32_t r = static_cast<uint32_t>((x * 23 + y * 7) % 256);
+                        const uint32_t g = static_cast<uint32_t>((x * 11 + y * 31) % 256);
+                        const uint32_t b = static_cast<uint32_t>((x * 5 + y * 13) % 256);
+                        const uint32_t pr = (r * a + 127) / 255;
+                        const uint32_t pg = (g * a + 127) / 255;
+                        const uint32_t pb = (b * a + 127) / 255;
+                        direct.data()[y * (direct.stride() / 4) + x] =
+                            (a << 24) | (pr << 16) | (pg << 8) | pb;
+                    }
+                }
+                std::memcpy(reference.data(), direct.data(),
+                    static_cast<size_t>(target_h) * static_cast<size_t>(direct.stride()));
+                uint32_t solid_pixel = fg;
+                gritty::util::PixmanImage solid(pixman_image_create_bits(
+                    PIXMAN_a8r8g8b8, 1, 1, &solid_pixel, 4));
+                REQUIRE(solid.valid());
+                pixman_image_set_repeat(solid.get(), PIXMAN_REPEAT_NORMAL);
+                const bool clipped = variant == 1;
+                int clip_x0 = 0, clip_y0 = 0, clip_x1 = target_w, clip_y1 = target_h;
+                if (clipped) {
+                    clip_x0 = dst_x + 1;
+                    clip_y0 = dst_y + 1;
+                    clip_x1 = dst_x + width - 1;
+                    clip_y1 = dst_y + height - 1;
+                }
+                pixman_region32_t clip;
+                pixman_region32_init_rect(&clip, clip_x0, clip_y0,
+                    static_cast<unsigned>(std::max(0, clip_x1 - clip_x0)),
+                    static_cast<unsigned>(std::max(0, clip_y1 - clip_y0)));
+                pixman_image_set_clip_region32(reference.get(), &clip);
+                pixman_image_composite32(PIXMAN_OP_OVER, solid.get(), mask.get(),
+                    reference.get(), 0, 0, 0, 0, dst_x, dst_y, width, height);
+                pixman_image_set_clip_region32(reference.get(), nullptr);
+                pixman_region32_fini(&clip);
+                REQUIRE(blend_a8_opaque_over(direct.get(), fg, mask.get(),
+                    dst_x, dst_y, width, height, clip_x0, clip_y0, clip_x1, clip_y1));
+                CHECK(std::memcmp(direct.data(), reference.data(),
+                    static_cast<size_t>(target_h) * static_cast<size_t>(direct.stride())) == 0);
+            }
+        }
+    }
+    gritty::util::PixmanImage mask(pixman_image_create_bits(PIXMAN_a8, 1, 1, nullptr, 1));
+    REQUIRE(mask.valid());
+    CHECK_FALSE(blend_a8_opaque_over(mask.get(), 0x80abcdefu, mask.get(), 0, 0, 1, 1, 0, 0, 1, 1));
+}
+
 TEST_CASE("Combining marks are shaped and drawn as a cluster") {
     FontEngine fonts;
     REQUIRE(fonts.load_font(find_test_font(), 12.0, 96));
@@ -1081,7 +1154,7 @@ TEST_CASE("Short plain-glyph runs are pixel-identical with lookahead removed") {
     TerminalEngine engine(6, 2);
     engine.set_cursor_visible(false);
     auto& grid = engine.grid();
-    const char32_t sample[] = U"abcXY";
+    const char32_t sample[] = U"abcXYabcXYab";
     for (int y = 0; y < 2; ++y)
         for (int x = 0; x < 6; ++x) {
             Cell cell;

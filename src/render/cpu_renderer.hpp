@@ -20,6 +20,23 @@ struct RenderConfig {
     bool render_cursor{true};
 };
 
+// Bit-exact replacement for pixman_image_composite32(PIXMAN_OP_OVER, solid,
+// a8_mask, a8r8g8b8_target) when the solid foreground is opaque. Returns false
+// when the arguments do not satisfy those preconditions.
+[[nodiscard]] bool blend_a8_opaque_over(
+    pixman_image_t* target,
+    uint32_t fg_argb,
+    pixman_image_t* mask,
+    int dst_x,
+    int dst_y,
+    int width,
+    int height,
+    int clip_x0,
+    int clip_y0,
+    int clip_x1,
+    int clip_y1
+) noexcept;
+
 class CpuRenderer final {
 public:
     explicit CpuRenderer(FontEngine& font_engine, RenderConfig config = RenderConfig{});
@@ -109,6 +126,8 @@ private:
     [[nodiscard]] uint32_t resolve_foreground(
         const core::Cell& cell, const core::TerminalEngine& engine) const noexcept;
     [[nodiscard]] const void* glyph_atlas_handle(const CachedGlyph& glyph);
+    [[nodiscard]] const void* glyph_atlas_handle_mask(pixman_image_t* mask);
+    void retain_batch_masks();
     // Reuse one in-place 1x1 image for every solid color instead of allocating
     // pixman solid fills while rendering high-frequency SGR color changes.
     pixman_image_t* get_solid_fill(uint32_t argb);
@@ -225,10 +244,12 @@ private:
         int x{0}, y{0}, width{0}, height{0};
         int row{0};
         const void* handle{nullptr};
+        pixman_image_t* mask{nullptr};
+        bool mask_ref{false};
     };
     std::vector<BatchGlyph> glyph_batch_;
-    std::array<util::PixmanImage, kMinGlyphBatch - 1> glyph_batch_fallback_masks_;
     std::vector<pixman_glyph_t> glyph_write_;
+    bool glyph_batch_handles_ready_{false};
     uint32_t glyph_batch_color_{0};
     int glyph_batch_x0_{0}, glyph_batch_y0_{0}, glyph_batch_x1_{0}, glyph_batch_y1_{0};
     std::vector<core::ScrollOp> scroll_scratch_;
