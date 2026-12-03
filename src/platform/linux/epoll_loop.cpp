@@ -193,7 +193,8 @@ void EpollRunLoop::drain_posted() {
 void EpollRunLoop::wake() {
     if (!wake_fd_.valid()) return;
     const uint64_t one = 1;
-    (void)::write(wake_fd_.get(), &one, sizeof(one));
+    const ssize_t written = ::write(wake_fd_.get(), &one, sizeof(one));
+    (void)written;
 }
 
 void EpollRunLoop::drain_wake() noexcept {
