@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="CPU-rendered terminal emulator for tmux on Linux and macOS (development version)"
 arch=('x86_64' 'aarch64')
 url='https://github.com/levinion/gritty'
-license=('MIT')
+license=('GPL-3.0-only')
 provides=('gritty')
 conflicts=('gritty')
 depends=(
@@ -27,7 +27,7 @@ makedepends=(
   'wayland-protocols'
   'git'
 )
-checkdepends=('doctest')
+checkdepends=('doctest' 'tmux' 'ttf-dejavu')
 source=("git+$url.git")
 sha256sums=('SKIP')
 
@@ -51,7 +51,8 @@ build() {
 }
 
 check() {
-  meson test -C build --print-errorlogs
+  GRITTY_TEST_FONT=/usr/share/fonts/TTF/DejaVuSansMono.ttf \
+    meson test -C build --print-errorlogs
 }
 
 package() {
