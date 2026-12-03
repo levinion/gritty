@@ -410,9 +410,7 @@ def run_once(
                     process.wait(timeout=2.0)
 
 
-def _prepare_subset_dir(corpus: Path, cases: list[str], all_cases: list[str], parent: Path) -> Path | None:
-    if set(cases) == set(all_cases):
-        return None
+def _prepare_subset_dir(corpus: Path, cases: list[str], parent: Path) -> Path:
     subset = parent / "benchmarks"
     subset.mkdir(parents=True, exist_ok=True)
     for case in cases:
@@ -515,10 +513,16 @@ def main() -> int:
     if not cases:
         raise SystemExit("No benchmark cases selected")
 
-    vte_version = subprocess.check_output([vtebench_bin, "--version"], text=True).strip()
+    try:
+        vte_version = subprocess.check_output(
+            [vtebench_bin, "--version"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        # Older vtebench releases (0.3.x) do not implement --version.
+        vte_version = "unknown"
 
     with tempfile.TemporaryDirectory(prefix="gritty-vtebench-corpus-") as subset_root:
-        subset_dir = _prepare_subset_dir(corpus, cases, all_cases, Path(subset_root))
+        subset_dir = _prepare_subset_dir(corpus, cases, Path(subset_root))
 
         if args.ab_bins:
             bin_a, bin_b = args.ab_bins
