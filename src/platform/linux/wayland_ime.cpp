@@ -157,6 +157,15 @@ const zwp_text_input_v3_listener kTextInputListener = {
     .commit_string = text_input_commit_string,
     .delete_surrounding_text = text_input_delete_surrounding_text,
     .done = text_input_done,
+#if defined(ZWP_TEXT_INPUT_V3_ACTION_SINCE_VERSION)
+    .action = nullptr,
+#endif
+#if defined(ZWP_TEXT_INPUT_V3_LANGUAGE_SINCE_VERSION)
+    .language = nullptr,
+#endif
+#if defined(ZWP_TEXT_INPUT_V3_PREEDIT_HINT_SINCE_VERSION)
+    .preedit_hint = nullptr,
+#endif
 };
 
 } // namespace

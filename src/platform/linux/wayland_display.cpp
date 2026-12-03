@@ -723,6 +723,9 @@ const wl_pointer_listener kPointerListener = {
 #if defined(WL_POINTER_AXIS_RELATIVE_DIRECTION_SINCE_VERSION)
     .axis_relative_direction = pointer_axis_relative_direction,
 #endif
+#if defined(WL_POINTER_WARP_SINCE_VERSION)
+    .warp = nullptr,
+#endif
 };
 
 void output_geometry(
