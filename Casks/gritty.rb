@@ -16,7 +16,7 @@ cask "gritty" do
   end
 
   depends_on arch: :arm64
-  depends_on macos: ">= :sequoia"
+  depends_on macos: :sequoia
   depends_on formula: [
     "pixman",
     "freetype",
@@ -28,10 +28,9 @@ cask "gritty" do
   app "Gritty.app"
   binary "#{appdir}/Gritty.app/Contents/MacOS/gritty"
 
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-cr", "#{appdir}/Gritty.app"],
-                   sudo: false
+  postflight_steps do
+    run "/usr/bin/xattr",
+        args: ["-cr", "{{appdir}}/Gritty.app"]
   end
 
   zap trash: [
