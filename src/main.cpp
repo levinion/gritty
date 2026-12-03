@@ -32,6 +32,7 @@
 #include "platform/linux/fc_discovery.hpp"
 #include "platform/linux/wayland_display.hpp"
 #include "platform/linux/wayland_surface.hpp"
+#include "platform/linux/wl_clipboard.hpp"
 #endif
 
 using namespace gritty;
@@ -49,12 +50,6 @@ using PlatformFontFinder = platform::wayland::FontconfigFinder;
 #endif
 
 using PlatformZoomAction = PlatformSurface::ZoomAction;
-
-class NullClipboard final : public platform::IClipboard {
-public:
-    void copy_text(std::string_view) override {}
-    std::string paste_text() override { return {}; }
-};
 
 std::string find_default_config() {
     std::error_code ec;
@@ -279,7 +274,8 @@ public:
         auto clipboard = std::make_unique<platform::macos::PasteboardClipboard>();
 #elif defined(PLATFORM_LINUX)
         auto surface = std::make_unique<PlatformSurface>(*display_, 0, 0);
-        auto clipboard = std::make_unique<NullClipboard>();
+        auto clipboard = std::make_unique<platform::wayland::WaylandClipboardAdapter>(
+            display_->clipboard());
 #endif
         PlatformSurface* surf_ptr = surface.get();
 #if defined(PLATFORM_LINUX)

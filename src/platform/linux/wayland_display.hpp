@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string_view>
 
 #include <wayland-client.h>
 
@@ -20,6 +21,8 @@ struct xdg_activation_v1;
 namespace gritty::platform::wayland {
 
 class EpollRunLoop;
+class WaylandClipboard;
+class WaylandIme;
 class WaylandSurface;
 struct WaylandDisplayState;
 
@@ -59,6 +62,7 @@ public:
     [[nodiscard]] xdg_activation_v1* activation() const noexcept;
 
     [[nodiscard]] EpollRunLoop* loop() const noexcept;
+    [[nodiscard]] WaylandClipboard* clipboard() const noexcept;
     [[nodiscard]] uint32_t last_serial() const noexcept;
     [[nodiscard]] uint32_t pointer_enter_serial() const noexcept;
     [[nodiscard]] int output_scale(wl_output* output) const noexcept;
@@ -71,6 +75,14 @@ public:
     // Applies `shape` if the pointer is currently over a window. WaylandSurface
     // calls this from set_cursor_shape().
     void update_cursor(WaylandSurface& surface, MouseCursorShape shape);
+
+    // Clipboard / primary selection paste requests.
+    void request_clipboard_paste(std::function<void(std::string_view)> callback);
+    void request_primary_paste(std::function<void(std::string_view)> callback);
+    // IME candidate-window placement.
+    void update_ime_cursor_rect(
+        WaylandSurface& surface,
+        const IWindowSurface::CursorRect& rect);
 
 private:
     std::unique_ptr<WaylandDisplayState> impl_;

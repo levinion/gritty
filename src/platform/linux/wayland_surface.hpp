@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "input/input_events.hpp"
 #include "platform/pal_interfaces.hpp"
@@ -71,6 +72,9 @@ public:
     void set_close_callback(CloseCallback cb) override;
     void set_frame_ready_callback(FrameReadyCallback cb) override;
     void set_focus_callback(FocusCallback cb) override;
+    void set_cursor_rect_provider(CursorRectProvider cb) override;
+    void set_mouse_reporting_provider(MouseReportingProvider cb) override;
+    [[nodiscard]] CursorRect cursor_rect() const noexcept;
 
     void set_quit_request_callback(std::function<void()> cb);
     void set_new_window_callback(std::function<void()> cb);
@@ -81,6 +85,8 @@ public:
     void on_key_event(const input::KeyEvent& event);
     void on_mouse_event(const input::MouseEvent& event);
     void on_user_activity();
+    void on_text_commit(std::string_view text);
+    void on_preedit(std::string_view text, size_t sel_start, size_t sel_end);
     void on_output_scale(wl_output* output, int32_t scale);
     void on_output_removed(wl_output* output);
 
@@ -90,5 +96,8 @@ public:
 private:
     std::unique_ptr<WaylandSurfaceState> impl_;
 };
+
+// Desktop integration safety filter, unit-tested without a compositor.
+[[nodiscard]] bool is_safe_external_url(std::string_view url) noexcept;
 
 } // namespace gritty::platform::wayland

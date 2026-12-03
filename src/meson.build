@@ -21,7 +21,9 @@ elif host_os == 'linux'
     'platform/linux/fc_discovery.cpp',
     'platform/linux/shm_pool.cpp',
     'platform/linux/wayland_display.cpp',
+    'platform/linux/wayland_ime.cpp',
     'platform/linux/wayland_surface.cpp',
+    'platform/linux/wl_clipboard.cpp',
     'platform/linux/xkb_input.cpp',
   )
   platform_sources += wayland_protocol_sources

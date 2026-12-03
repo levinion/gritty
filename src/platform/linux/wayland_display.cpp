@@ -15,7 +15,9 @@
 #include <wayland-cursor.h>
 
 #include "platform/linux/epoll_loop.hpp"
+#include "platform/linux/wayland_ime.hpp"
 #include "platform/linux/wayland_surface.hpp"
+#include "platform/linux/wl_clipboard.hpp"
 #include "platform/linux/xkb_input.hpp"
 
 #include "cursor-shape-v1-client-protocol.h"
@@ -124,6 +126,8 @@ struct WaylandDisplayState {
     WaylandSurface* pointer_focus{nullptr};
 
     XkbInput xkb;
+    std::unique_ptr<WaylandClipboard> clipboard;
+    std::unique_ptr<WaylandIme> ime;
     EpollRunLoop* loop{nullptr};
     int fd{-1};
     bool want_write{false};
@@ -152,6 +156,9 @@ struct WaylandDisplayState {
 };
 
 WaylandDisplayState::~WaylandDisplayState() {
+    // These own data devices/text input created from the seat and managers.
+    ime.reset();
+    clipboard.reset();
     if (cursor_shape_device) wp_cursor_shape_device_v1_destroy(cursor_shape_device);
     if (pointer) wl_pointer_destroy(pointer);
     if (keyboard) wl_keyboard_destroy(keyboard);
@@ -806,7 +813,15 @@ bool WaylandDisplay::connect() {
     if (wl_display_roundtrip(state.display) < 0) return false;
     if (wl_display_roundtrip(state.display) < 0) return false;
 
-    return state.compositor && state.shm && state.wm_base;
+    if (!(state.compositor && state.shm && state.wm_base)) return false;
+
+    if (!state.clipboard) {
+        state.clipboard = std::make_unique<WaylandClipboard>(*this);
+    }
+    if (!state.ime) {
+        state.ime = std::make_unique<WaylandIme>(*this);
+    }
+    return true;
 }
 
 void WaylandDisplay::attach(EpollRunLoop& loop) {
@@ -865,6 +880,10 @@ xdg_activation_v1* WaylandDisplay::activation() const noexcept {
 
 EpollRunLoop* WaylandDisplay::loop() const noexcept { return impl_->loop; }
 
+WaylandClipboard* WaylandDisplay::clipboard() const noexcept {
+    return impl_->clipboard.get();
+}
+
 uint32_t WaylandDisplay::last_serial() const noexcept { return impl_->last_serial; }
 
 uint32_t WaylandDisplay::pointer_enter_serial() const noexcept {
@@ -884,6 +903,7 @@ void WaylandDisplay::unregister_surface(wl_surface* surface) {
     const auto it = state.surfaces.find(surface);
     if (it == state.surfaces.end()) return;
     WaylandSurface* window = it->second;
+    if (state.ime) state.ime->surface_destroyed(*window);
     state.surfaces.erase(it);
     if (state.keyboard_focus == window) {
         state.xkb.cancel_repeat();
@@ -909,6 +929,29 @@ void WaylandDisplay::update_cursor(WaylandSurface& surface, MouseCursorShape sha
     if (impl_->pointer_focus == &surface && impl_->pointer_enter_serial != 0) {
         impl_->apply_cursor(shape);
     }
+}
+
+void WaylandDisplay::request_clipboard_paste(
+    std::function<void(std::string_view)> callback
+) {
+    if (impl_->clipboard) {
+        impl_->clipboard->request_clipboard_paste(std::move(callback));
+    }
+}
+
+void WaylandDisplay::request_primary_paste(
+    std::function<void(std::string_view)> callback
+) {
+    if (impl_->clipboard) {
+        impl_->clipboard->request_primary_paste(std::move(callback));
+    }
+}
+
+void WaylandDisplay::update_ime_cursor_rect(
+    WaylandSurface& surface,
+    const IWindowSurface::CursorRect& rect
+) {
+    if (impl_->ime) impl_->ime->update_cursor_rect(surface, rect);
 }
 
 } // namespace gritty::platform::wayland

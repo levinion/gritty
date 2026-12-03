@@ -4,11 +4,17 @@
 #include "platform/linux/wayland_surface.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <fcntl.h>
 #include <string_view>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 #include <wayland-client.h>
 
 #include "fractional-scale-v1-client-protocol.h"
@@ -16,6 +22,7 @@
 #include "platform/linux/shm_pool.hpp"
 #include "platform/linux/wayland_display.hpp"
 #include "viewporter-client-protocol.h"
+#include "xdg-activation-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
@@ -24,7 +31,68 @@ namespace {
 
 constexpr int kBufferTrimDelayMs = 2000;
 
+void close_inherited_fds() noexcept {
+    for (int fd = 3; fd < 1024; ++fd) ::close(fd);
+}
+
+// Double-fork so helpers are reparented to PID 1. The intermediate child is
+// reaped here; PosixPty's waitpid() keeps the default SIGCHLD behavior.
+void spawn_detached(const char* program, const std::vector<std::string>& args) {
+    if (!program) return;
+    const pid_t pid = ::fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        (void)::setsid();
+        const pid_t grandchild = ::fork();
+        if (grandchild < 0) ::_exit(127);
+        if (grandchild > 0) ::_exit(0);
+
+        const int devnull = ::open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)::dup2(devnull, STDIN_FILENO);
+            (void)::dup2(devnull, STDOUT_FILENO);
+            (void)::dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) ::close(devnull);
+        }
+        close_inherited_fds();
+
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 2);
+        argv.push_back(const_cast<char*>(program));
+        for (const auto& arg : args) {
+            argv.push_back(const_cast<char*>(arg.c_str()));
+        }
+        argv.push_back(nullptr);
+        ::execvp(program, argv.data());
+        ::_exit(127);
+    }
+    while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+}
+
+bool scheme_prefix(std::string_view url, std::string_view prefix) noexcept {
+    if (url.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        const char c = url[i];
+        const char lowered =
+            c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+        if (lowered != prefix[i]) return false;
+    }
+    return true;
+}
+
 } // namespace
+
+bool is_safe_external_url(std::string_view url) noexcept {
+    if (url.empty() || url.front() == '-') return false;
+    for (const char c : url) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte < 0x20 || byte == 0x7f) return false;
+    }
+    return scheme_prefix(url, "http://") ||
+        scheme_prefix(url, "https://") ||
+        scheme_prefix(url, "mailto:") ||
+        scheme_prefix(url, "file://");
+}
 
 struct WaylandSurfaceState {
     struct LifeToken {
@@ -71,6 +139,10 @@ struct WaylandSurfaceState {
     bool frame_ready_posted_{false};
     bool retry_on_release_{false};
     bool pending_scale_refresh_{false};
+
+    xdg_activation_token_v1* activation_token{nullptr};
+    IWindowSurface::MouseReportingProvider mouse_reporting_provider;
+    IWindowSurface::CursorRectProvider cursor_rect_provider;
 
     std::function<void(const input::KeyEvent&)> key_cb;
     std::function<void(std::string_view)> text_commit_cb;
@@ -124,9 +196,31 @@ struct WaylandSurfaceState {
 
     void on_key_event(const input::KeyEvent& event);
     void on_mouse_event(const input::MouseEvent& event);
+    void request_clipboard_paste();
+    void request_primary_paste();
 };
 
 namespace {
+
+void activation_token_done(
+    void* data,
+    xdg_activation_token_v1* token,
+    const char* token_name
+) {
+    auto* state = static_cast<WaylandSurfaceState*>(data);
+    if (state->activation_token == token) state->activation_token = nullptr;
+    if (state->display && state->display->activation() && state->surface &&
+        token_name) {
+        xdg_activation_v1_activate(
+            state->display->activation(), token_name, state->surface);
+        state->display->flush();
+    }
+    xdg_activation_token_v1_destroy(token);
+}
+
+const xdg_activation_token_v1_listener kActivationTokenListener = {
+    .done = activation_token_done,
+};
 
 void surface_enter(void* data, wl_surface*, wl_output* output) {
     static_cast<WaylandSurfaceState*>(data)->handle_surface_enter(output);
@@ -309,6 +403,10 @@ WaylandSurfaceState::WaylandSurfaceState(
 WaylandSurfaceState::~WaylandSurfaceState() {
     life->alive = false;
     if (!display) return;
+    if (activation_token) {
+        xdg_activation_token_v1_destroy(activation_token);
+        activation_token = nullptr;
+    }
     if (auto* loop = display->loop()) {
         loop->cancel_scoped_timer(
             reinterpret_cast<uintptr_t>(this), IEventLoop::TimerId::Default);
@@ -713,6 +811,14 @@ void WaylandSurfaceState::on_key_event(const input::KeyEvent& event) {
     // particular Ctrl+Shift+Q must not trigger the activity hook: that would
     // immediately disarm the quit confirmation and make the second press
     // ask for confirmation all over again.
+    if (event.mods.ctrl && event.mods.shift && paste_cb &&
+        (base == U'v' || base == U'V')) {
+        if (is_press) {
+            if (activity_cb) activity_cb();
+            request_clipboard_paste();
+        }
+        return;
+    }
     if (event.mods.ctrl && event.mods.shift && quit_request_cb &&
         (base == U'q' || base == U'Q')) {
         if (is_press) quit_request_cb();
@@ -752,7 +858,33 @@ void WaylandSurfaceState::on_key_event(const input::KeyEvent& event) {
 
 void WaylandSurfaceState::on_mouse_event(const input::MouseEvent& event) {
     if (activity_cb) activity_cb();
+    if (event.button == input::MouseButton::Middle &&
+        event.action == input::MouseAction::Press && paste_cb &&
+        !(mouse_reporting_provider && mouse_reporting_provider())) {
+        request_primary_paste();
+        return;
+    }
     if (mouse_cb) mouse_cb(event);
+}
+
+void WaylandSurfaceState::request_clipboard_paste() {
+    if (!display) return;
+    const std::weak_ptr<LifeToken> weak = life;
+    display->request_clipboard_paste([this, weak](std::string_view text) {
+        const auto token = weak.lock();
+        if (!token || !token->alive) return;
+        if (paste_cb) paste_cb(text);
+    });
+}
+
+void WaylandSurfaceState::request_primary_paste() {
+    if (!display) return;
+    const std::weak_ptr<LifeToken> weak = life;
+    display->request_primary_paste([this, weak](std::string_view text) {
+        const auto token = weak.lock();
+        if (!token || !token->alive) return;
+        if (paste_cb) paste_cb(text);
+    });
 }
 
 WaylandSurface::WaylandSurface(
@@ -782,6 +914,10 @@ bool WaylandSurface::is_ready() const noexcept { return impl_->ready; }
 
 void WaylandSurface::present(const util::PixmanRegion& damage) {
     impl_->present(damage);
+    if (impl_->cursor_rect_provider && impl_->display) {
+        impl_->display->update_ime_cursor_rect(
+            *this, impl_->cursor_rect_provider());
+    }
 }
 
 bool WaylandSurface::request_frame() { return impl_->request_frame(); }
@@ -882,6 +1018,26 @@ void WaylandSurface::set_frame_ready_callback(FrameReadyCallback cb) {
 void WaylandSurface::set_focus_callback(FocusCallback cb) {
     impl_->focus_cb = std::move(cb);
 }
+void WaylandSurface::set_cursor_rect_provider(CursorRectProvider cb) {
+    impl_->cursor_rect_provider = std::move(cb);
+}
+void WaylandSurface::set_mouse_reporting_provider(MouseReportingProvider cb) {
+    impl_->mouse_reporting_provider = std::move(cb);
+}
+WaylandSurface::CursorRect WaylandSurface::cursor_rect() const noexcept {
+    return impl_->cursor_rect_provider ? impl_->cursor_rect_provider()
+                                       : CursorRect{};
+}
+void WaylandSurface::on_text_commit(std::string_view text) {
+    if (impl_->text_commit_cb) impl_->text_commit_cb(text);
+}
+void WaylandSurface::on_preedit(
+    std::string_view text,
+    size_t sel_start,
+    size_t sel_end
+) {
+    if (impl_->preedit_cb) impl_->preedit_cb(text, sel_start, sel_end);
+}
 void WaylandSurface::set_quit_request_callback(std::function<void()> cb) {
     impl_->quit_request_cb = std::move(cb);
 }
@@ -914,8 +1070,43 @@ void WaylandSurface::on_output_removed(wl_output* output) {
 bool WaylandSurface::valid() const noexcept { return impl_->valid(); }
 wl_surface* WaylandSurface::surface() const noexcept { return impl_->surface; }
 
-void WaylandSurface::open_url(std::string_view) {}
-void WaylandSurface::send_notification(std::string_view, std::string_view) {}
-void WaylandSurface::ring_bell() {}
+void WaylandSurface::open_url(std::string_view url) {
+    if (!is_safe_external_url(url)) return;
+    spawn_detached("xdg-open", {std::string(url)});
+}
+
+void WaylandSurface::send_notification(
+    std::string_view title,
+    std::string_view body
+) {
+    if (title.empty() && body.empty()) return;
+    spawn_detached(
+        "notify-send",
+        {"--app-name=Gritty", "--", std::string(title), std::string(body)});
+}
+
+void WaylandSurface::ring_bell() {
+    auto& state = *impl_;
+    if (state.focused || !state.display || !state.surface) return;
+    auto* activation = state.display->activation();
+    if (!activation) return;
+
+    if (state.activation_token) {
+        xdg_activation_token_v1_destroy(state.activation_token);
+        state.activation_token = nullptr;
+    }
+    state.activation_token =
+        xdg_activation_v1_get_activation_token(activation);
+    if (!state.activation_token) return;
+    xdg_activation_token_v1_add_listener(
+        state.activation_token, &kActivationTokenListener, &state);
+    xdg_activation_token_v1_set_surface(
+        state.activation_token, state.surface);
+    xdg_activation_token_v1_set_serial(
+        state.activation_token, state.display->last_serial(),
+        state.display->seat());
+    xdg_activation_token_v1_commit(state.activation_token);
+    state.display->flush();
+}
 
 } // namespace gritty::platform::wayland

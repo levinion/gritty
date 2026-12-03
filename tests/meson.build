@@ -20,7 +20,11 @@ test_sources = files(
 if host_os == 'darwin'
   test_sources += files('test_mac_input.mm', 'test_iosurface_pool.mm')
 elif host_os == 'linux'
-  test_sources += files('test_linux_platform.cpp', 'test_xkb_input.cpp')
+  test_sources += files(
+    'test_linux_platform.cpp',
+    'test_xkb_input.cpp',
+    'test_wayland_phase3.cpp',
+  )
 endif
 
 test_exe = executable('gritty_tests',
