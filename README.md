@@ -30,7 +30,7 @@ brew install --cask gritty
 AUR metadata for the latest release and the development branch lives in [packaging/aur](packaging/aur):
 
 ```sh
-cd packaging/aur/gritty       # or packaging/aur/gritty-git
+cd packaging/aur/gritty-bin   # or packaging/aur/gritty-git
 makepkg -si
 ```
 

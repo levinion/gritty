@@ -106,19 +106,28 @@ jobs:
           text = re.sub(r'sha256 "[0-9a-f]{64}"', f'sha256 "{cask_sha}"', text, count=1)
           cask.write_text(text)
 
-          pkg = pathlib.Path("packaging/aur/gritty/PKGBUILD")
+          pkg = pathlib.Path("packaging/aur/gritty-bin/PKGBUILD")
           text = pkg.read_text()
           text = re.sub(r'^pkgver=.*$', f'pkgver={version}', text, count=1, flags=re.M)
           text = re.sub(r'^pkgrel=.*$', 'pkgrel=1', text, count=1, flags=re.M)
           text = re.sub(r'^sha256sums=\(.*\)$', f"sha256sums=('{aur_sha}')", text, count=1, flags=re.M)
           pkg.write_text(text)
+
+          srcinfo = pathlib.Path("packaging/aur/gritty-bin/.SRCINFO")
+          text = srcinfo.read_text()
+          text = re.sub(r'^\tpkgver = .*$', f'\tpkgver = {version}', text, count=1, flags=re.M)
+          text = re.sub(r'^\tsource = .*$',
+              f'\tsource = gritty-{version}.tar.gz::https://github.com/levinion/gritty/archive/refs/tags/v{version}.tar.gz',
+              text, count=1, flags=re.M)
+          text = re.sub(r'^\tsha256sums = .*$', f'\tsha256sums = {aur_sha}', text, count=1, flags=re.M)
+          srcinfo.write_text(text)
           PY
 
       - name: Commit and push Cask and AUR metadata
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Casks/gritty.rb packaging/aur/gritty/PKGBUILD
+          git add Casks/gritty.rb packaging/aur/gritty-bin/PKGBUILD packaging/aur/gritty-bin/.SRCINFO
           if git diff --cached --quiet; then
             echo "Cask and AUR metadata are already current"
           else
@@ -168,7 +177,7 @@ jobs:
 
           version = os.environ["VERSION"]
           sha = os.environ["SHA256"]
-          pkg = pathlib.Path("packaging/aur/gritty/PKGBUILD")
+          pkg = pathlib.Path("packaging/aur/gritty-bin/PKGBUILD")
           text = pkg.read_text()
           text = re.sub(r'^pkgver=.*$', f'pkgver={version}', text, count=1, flags=re.M)
           text = re.sub(r'^pkgrel=.*$', 'pkgrel=1', text, count=1, flags=re.M)
@@ -182,10 +191,10 @@ jobs:
           id -u builder >/dev/null 2>&1 || useradd -m builder
           rm -rf /tmp/aur-build
           mkdir -p /tmp/aur-build
-          cp packaging/aur/gritty/PKGBUILD /tmp/aur-build/PKGBUILD
+          cp packaging/aur/gritty-bin/PKGBUILD /tmp/aur-build/PKGBUILD
           chown -R builder:builder /tmp/aur-build
           su - builder -c 'cd /tmp/aur-build && makepkg --printsrcinfo > .SRCINFO'
-          cp /tmp/aur-build/.SRCINFO packaging/aur/gritty/.SRCINFO
+          cp /tmp/aur-build/.SRCINFO packaging/aur/gritty-bin/.SRCINFO
 
       - name: Publish to AUR
         if: steps.aur.outputs.enabled == 'true'
@@ -203,11 +212,11 @@ jobs:
           chmod 600 "$SSH_DIR/id_ed25519"
           printf '%s\n' 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$SSH_DIR/known_hosts"
           export GIT_SSH_COMMAND="ssh -i $SSH_DIR/id_ed25519 -o IdentitiesOnly=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$SSH_DIR/known_hosts -o StrictHostKeyChecking=yes"
-          rm -rf /tmp/aur-gritty
-          git clone ssh://aur@aur.archlinux.org/gritty.git /tmp/aur-gritty
-          cp packaging/aur/gritty/PKGBUILD /tmp/aur-gritty/PKGBUILD
-          cp packaging/aur/gritty/.SRCINFO /tmp/aur-gritty/.SRCINFO
-          cd /tmp/aur-gritty
+          rm -rf /tmp/aur-gritty-bin
+          git clone ssh://aur@aur.archlinux.org/gritty-bin.git /tmp/aur-gritty-bin
+          cp packaging/aur/gritty-bin/PKGBUILD /tmp/aur-gritty-bin/PKGBUILD
+          cp packaging/aur/gritty-bin/.SRCINFO /tmp/aur-gritty-bin/.SRCINFO
+          cd /tmp/aur-gritty-bin
           git config user.name "levinion"
           git config user.email "levinnion@gmail.com"
           git add PKGBUILD .SRCINFO
