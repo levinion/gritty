@@ -1,6 +1,6 @@
 # Maintainer: levinion <https://github.com/levinion>
 pkgname=gritty-bin
-pkgver=2026.12.3.3
+pkgver=2026.12.3.4
 pkgrel=1
 pkgdesc="CPU-rendered terminal emulator for tmux on Linux and macOS"
 arch=('x86_64' 'aarch64')
