@@ -1,0 +1,78 @@
+name: AUR (gritty-git)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - packaging/aur/gritty-git/PKGBUILD
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish-aur-git:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    env:
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+    steps:
+      - name: Check AUR credentials
+        id: aur
+        run: |
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publish."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install AUR tools
+        if: steps.aur.outputs.enabled == 'true'
+        run: pacman -Sy --noconfirm --needed --disable-sandbox git openssh
+
+      - name: Checkout main
+        if: steps.aur.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Generate .SRCINFO
+        if: steps.aur.outputs.enabled == 'true'
+        run: |
+          id -u builder >/dev/null 2>&1 || useradd -m builder
+          rm -rf /tmp/aur-build
+          mkdir -p /tmp/aur-build
+          cp packaging/aur/gritty-git/PKGBUILD /tmp/aur-build/PKGBUILD
+          chown -R builder:builder /tmp/aur-build
+          su - builder -c 'cd /tmp/aur-build && makepkg --printsrcinfo > .SRCINFO'
+          cp /tmp/aur-build/.SRCINFO packaging/aur/gritty-git/.SRCINFO
+
+      - name: Publish to AUR
+        if: steps.aur.outputs.enabled == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publish."
+            exit 0
+          fi
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts
+          rm -rf /tmp/aur-gritty-git
+          git clone ssh://aur@aur.archlinux.org/gritty-git.git /tmp/aur-gritty-git
+          cp packaging/aur/gritty-git/PKGBUILD /tmp/aur-gritty-git/PKGBUILD
+          cp packaging/aur/gritty-git/.SRCINFO /tmp/aur-gritty-git/.SRCINFO
+          cd /tmp/aur-gritty-git
+          git config user.name "levinion"
+          git config user.email "levinnion@gmail.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR metadata is already current."
+            exit 0
+          fi
+          git commit -m "chore: update gritty-git"
+          git push origin HEAD:master

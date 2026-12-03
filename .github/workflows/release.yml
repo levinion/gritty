@@ -44,9 +44,11 @@ jobs:
           bash packaging/macos/package.sh "$VERSION"
           ARCHIVE="dist/gritty-${VERSION}-macos-arm64.tar.gz"
           SHA256="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
-          echo "asset_path=$ARCHIVE" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$VERSION"
+            echo "sha256=$SHA256"
+            echo "asset_path=$ARCHIVE"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
@@ -84,8 +86,12 @@ jobs:
         with:
           ref: main
 
-      - name: Update Homebrew Cask
+      - name: Update Homebrew Cask and AUR PKGBUILD
         run: |
+          TARBALL="/tmp/gritty-${VERSION}.tar.gz"
+          curl -fsSL "https://github.com/levinion/gritty/archive/refs/tags/v${VERSION}.tar.gz" -o "$TARBALL"
+          AUR_SHA="$(sha256sum "$TARBALL" | awk '{print $1}')"
+          export AUR_SHA
           python3 - <<'PY'
           import os
           import pathlib
@@ -93,21 +99,118 @@ jobs:
 
           version = os.environ["VERSION"]
           cask_sha = os.environ["CASK_SHA"]
+          aur_sha = os.environ["AUR_SHA"]
           cask = pathlib.Path("Casks/gritty.rb")
           text = cask.read_text()
           text = re.sub(r'version "[^"]+"', f'version "{version}"', text, count=1)
           text = re.sub(r'sha256 "[0-9a-f]{64}"', f'sha256 "{cask_sha}"', text, count=1)
           cask.write_text(text)
+
+          pkg = pathlib.Path("packaging/aur/gritty/PKGBUILD")
+          text = pkg.read_text()
+          text = re.sub(r'^pkgver=.*$', f'pkgver={version}', text, count=1, flags=re.M)
+          text = re.sub(r'^pkgrel=.*$', 'pkgrel=1', text, count=1, flags=re.M)
+          text = re.sub(r'^sha256sums=\(.*\)$', f"sha256sums=('{aur_sha}')", text, count=1, flags=re.M)
+          pkg.write_text(text)
           PY
 
-      - name: Commit and push Cask update
+      - name: Commit and push Cask and AUR metadata
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Casks/gritty.rb
+          git add Casks/gritty.rb packaging/aur/gritty/PKGBUILD
           if git diff --cached --quiet; then
-            echo "Cask metadata is already current"
+            echo "Cask and AUR metadata are already current"
           else
-            git commit -m "chore: sync cask for v${VERSION} [skip ci]"
+            git commit -m "chore: sync cask and AUR metadata for v${VERSION} [skip ci]"
             git push origin main
           fi
+  publish-aur:
+    needs: [build-macos, publish-release]
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    env:
+      VERSION: ${{ needs.build-macos.outputs.version }}
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+    steps:
+      - name: Check AUR credentials
+        id: aur
+        run: |
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publish."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install AUR tools
+        if: steps.aur.outputs.enabled == 'true'
+        run: pacman -Sy --noconfirm --needed --disable-sandbox git openssh curl python
+
+      - name: Checkout main
+        if: steps.aur.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Update AUR PKGBUILD
+        if: steps.aur.outputs.enabled == 'true'
+        run: |
+          TARBALL="/tmp/gritty-${VERSION}.tar.gz"
+          curl -fsSL "https://github.com/levinion/gritty/archive/refs/tags/v${VERSION}.tar.gz" -o "$TARBALL"
+          SHA256="$(sha256sum "$TARBALL" | awk '{print $1}')"
+          export VERSION SHA256
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          version = os.environ["VERSION"]
+          sha = os.environ["SHA256"]
+          pkg = pathlib.Path("packaging/aur/gritty/PKGBUILD")
+          text = pkg.read_text()
+          text = re.sub(r'^pkgver=.*$', f'pkgver={version}', text, count=1, flags=re.M)
+          text = re.sub(r'^pkgrel=.*$', 'pkgrel=1', text, count=1, flags=re.M)
+          text = re.sub(r'^sha256sums=\(.*\)$', f"sha256sums=('{sha}')", text, count=1, flags=re.M)
+          pkg.write_text(text)
+          PY
+
+      - name: Generate .SRCINFO
+        if: steps.aur.outputs.enabled == 'true'
+        run: |
+          id -u builder >/dev/null 2>&1 || useradd -m builder
+          rm -rf /tmp/aur-build
+          mkdir -p /tmp/aur-build
+          cp packaging/aur/gritty/PKGBUILD /tmp/aur-build/PKGBUILD
+          chown -R builder:builder /tmp/aur-build
+          su - builder -c 'cd /tmp/aur-build && makepkg --printsrcinfo > .SRCINFO'
+          cp /tmp/aur-build/.SRCINFO packaging/aur/gritty/.SRCINFO
+
+      - name: Publish to AUR
+        if: steps.aur.outputs.enabled == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publish."
+            exit 0
+          fi
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts
+          rm -rf /tmp/aur-gritty
+          git clone ssh://aur@aur.archlinux.org/gritty.git /tmp/aur-gritty
+          cp packaging/aur/gritty/PKGBUILD /tmp/aur-gritty/PKGBUILD
+          cp packaging/aur/gritty/.SRCINFO /tmp/aur-gritty/.SRCINFO
+          cd /tmp/aur-gritty
+          git config user.name "levinion"
+          git config user.email "levinnion@gmail.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR metadata is already current."
+            exit 0
+          fi
+          git commit -m "chore: release v${VERSION}"
+          git push origin HEAD:master
