@@ -44,6 +44,10 @@ bool fill_rect_argb(pixman_image_t* target, uint32_t argb,
     return true;
 }
 
+void* atlas_key_ptr(uint64_t key) noexcept {
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(key));
+}
+
 } // namespace
 
 bool blend_a8_opaque_over(
@@ -530,7 +534,7 @@ void CpuRenderer::render(
                             uint32_t generation = 0;
                             bool first = true;
                             for (auto& queued : glyph_batch_) {
-                                queued.handle = glyph_atlas_handle_mask(queued.mask);
+                                queued.handle = glyph_atlas_handle_mask(queued.mask, queued.atlas_key);
                                 if (!queued.handle) {
                                     handle_ok = false;
                                     break;
@@ -576,7 +580,7 @@ void CpuRenderer::render(
                     }
                     glyph_batch_.push_back(BatchGlyph{
                         gx, gy, glyph->width, glyph->height, y, handle,
-                        glyph->mask.get(), false});
+                        glyph->mask.get(), glyph->atlas_key, false});
                     glyph_batch_x0_ = std::min(glyph_batch_x0_, gx);
                     glyph_batch_y0_ = std::min(glyph_batch_y0_, gy);
                     glyph_batch_x1_ = std::max(glyph_batch_x1_, gx + glyph->width);
@@ -920,7 +924,7 @@ pixman_image_t* CpuRenderer::get_solid_fill(uint32_t argb) {
     return dynamic_solid_src_.get();
 }
 
-const void* CpuRenderer::glyph_atlas_handle_mask(pixman_image_t* mask) {
+const void* CpuRenderer::glyph_atlas_handle_mask(pixman_image_t* mask, uint64_t key) {
     if (!mask) return nullptr;
     if (!glyph_atlas_) {
         glyph_atlas_ = pixman_glyph_cache_create();
@@ -928,6 +932,9 @@ const void* CpuRenderer::glyph_atlas_handle_mask(pixman_image_t* mask) {
         atlas_generation_ = next_atlas_generation();
         atlas_entries_ = 0;
     }
+    void* cache_key = atlas_key_ptr(key);
+    if (const void* existing = pixman_glyph_cache_lookup(glyph_atlas_, cache_key, cache_key))
+        return existing;
     if (atlas_entries_ >= 8192) {
         // Pixman's internal glyph cache evicts and frees entries above 8192 on thaw;
         // rebuild and invalidate all embedded handles by generation before hitting it.
@@ -938,7 +945,8 @@ const void* CpuRenderer::glyph_atlas_handle_mask(pixman_image_t* mask) {
         atlas_entries_ = 0;
     }
     pixman_glyph_cache_freeze(glyph_atlas_);
-    const void* handle = pixman_glyph_cache_insert(glyph_atlas_, mask, mask, 0, 0, mask);
+    const void* handle = pixman_glyph_cache_insert(
+        glyph_atlas_, cache_key, cache_key, 0, 0, mask);
     pixman_glyph_cache_thaw(glyph_atlas_);
     if (handle) ++atlas_entries_;
     return handle;
@@ -950,7 +958,7 @@ const void* CpuRenderer::glyph_atlas_handle(const CachedGlyph& glyph) {
     if (!mask) return nullptr;
     if (glyph_atlas_ && glyph.atlas_generation == atlas_generation_ && glyph.atlas_handle)
         return glyph.atlas_handle;
-    const void* handle = glyph_atlas_handle_mask(mask);
+    const void* handle = glyph_atlas_handle_mask(mask, glyph.atlas_key);
     if (handle) {
         mutable_glyph.atlas_handle = handle;
         mutable_glyph.atlas_generation = atlas_generation_;

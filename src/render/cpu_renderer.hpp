@@ -126,7 +126,7 @@ private:
     [[nodiscard]] uint32_t resolve_foreground(
         const core::Cell& cell, const core::TerminalEngine& engine) const noexcept;
     [[nodiscard]] const void* glyph_atlas_handle(const CachedGlyph& glyph);
-    [[nodiscard]] const void* glyph_atlas_handle_mask(pixman_image_t* mask);
+    [[nodiscard]] const void* glyph_atlas_handle_mask(pixman_image_t* mask, uint64_t key);
     void retain_batch_masks();
     // Reuse one in-place 1x1 image for every solid color instead of allocating
     // pixman solid fills while rendering high-frequency SGR color changes.
@@ -245,6 +245,7 @@ private:
         int row{0};
         const void* handle{nullptr};
         pixman_image_t* mask{nullptr};
+        uint64_t atlas_key{0};
         bool mask_ref{false};
     };
     std::vector<BatchGlyph> glyph_batch_;

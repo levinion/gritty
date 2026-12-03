@@ -56,6 +56,9 @@ struct CachedGlyph {
     // Straight-colour emoji bitmaps are their own source image, not a mask.
     bool is_color{false};
 
+    // Stable atlas key; mask pointers can be reused after glyph-cache eviction.
+    uint64_t atlas_key{0};
+
     // Owned by the renderer's glyph atlas, not by the glyph cache. Generation
     // invalidates handles after an atlas rebuild.
     mutable const void* atlas_handle{nullptr};
@@ -231,6 +234,7 @@ private:
     // allocation while resetting per-cluster state.
     util::HbBuffer shape_buffer_;
     CachedGlyph transient_glyph_;
+    uint64_t next_atlas_key_{1};
     std::list<GlyphKey> glyph_lru_;
     std::unordered_map<GlyphKey, GlyphCacheEntry, GlyphKeyHash> glyph_cache_;
     // L1 lookup for printable ASCII: [bold * 2 + italic][cp - 0x20].

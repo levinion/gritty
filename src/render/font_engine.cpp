@@ -493,6 +493,7 @@ const CachedGlyph* FontEngine::rasterize_glyph(uint16_t face_idx, uint32_t glyph
 
     const FT_Bitmap& bitmap = face->glyph->bitmap;
     CachedGlyph cached;
+    cached.atlas_key = next_atlas_key_++;
     cached.bearing_x = face->glyph->bitmap_left;
     cached.bearing_y = face->glyph->bitmap_top;
 
