@@ -118,4 +118,80 @@ void VtParser::handle_sgr() {
     }
 }
 
+void VtParser::handle_sgr_simple(const int* vals, int count) {
+    if (count == 0) {
+        engine_.sgr_reset();
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        const int raw = vals[i];
+        const int val = raw < 0 ? 0 : raw;
+        switch (val) {
+            case 0: engine_.sgr_reset(); break;
+            case 1: engine_.sgr_bold(true); break;
+            case 2: engine_.sgr_dim(true); break;
+            case 3: engine_.sgr_italic(true); break;
+            case 4: engine_.sgr_underline(UnderlineStyle::Single); break;
+            case 5: engine_.sgr_blink(true); break;
+            case 7: engine_.sgr_inverse(true); break;
+            case 8: engine_.sgr_invisible(true); break;
+            case 9: engine_.sgr_strikethrough(true); break;
+            case 21: engine_.sgr_underline(UnderlineStyle::Double); break;
+            case 22:
+                engine_.sgr_bold(false);
+                engine_.sgr_dim(false);
+                break;
+            case 23: engine_.sgr_italic(false); break;
+            case 24: engine_.sgr_underline(UnderlineStyle::None); break;
+            case 25: engine_.sgr_blink(false); break;
+            case 27: engine_.sgr_inverse(false); break;
+            case 28: engine_.sgr_invisible(false); break;
+            case 29: engine_.sgr_strikethrough(false); break;
+            case 30: case 31: case 32: case 33:
+            case 34: case 35: case 36: case 37:
+                engine_.sgr_fg_color(Color::make_indexed(static_cast<uint8_t>(val - 30)));
+                break;
+            case 39: engine_.sgr_fg_color(Color::make_default()); break;
+            case 40: case 41: case 42: case 43:
+            case 44: case 45: case 46: case 47:
+                engine_.sgr_bg_color(Color::make_indexed(static_cast<uint8_t>(val - 40)));
+                break;
+            case 49: engine_.sgr_bg_color(Color::make_default()); break;
+            case 90: case 91: case 92: case 93:
+            case 94: case 95: case 96: case 97:
+                engine_.sgr_fg_color(Color::make_indexed(static_cast<uint8_t>(val - 90 + 8)));
+                break;
+            case 100: case 101: case 102: case 103:
+            case 104: case 105: case 106: case 107:
+                engine_.sgr_bg_color(Color::make_indexed(static_cast<uint8_t>(val - 100 + 8)));
+                break;
+            case 38:
+            case 48:
+            case 58: {
+                auto apply_color = [&](Color c) {
+                    if (val == 38) engine_.sgr_fg_color(c);
+                    else if (val == 48) engine_.sgr_bg_color(c);
+                    else engine_.sgr_underline_color(c);
+                };
+                if (i + 1 < count) {
+                    const int type = vals[i + 1];
+                    if (type == 5 && i + 2 < count) {
+                        apply_color(Color::make_indexed(static_cast<uint8_t>(vals[i + 2])));
+                        i += 2;
+                    } else if (type == 2 && i + 4 < count) {
+                        apply_color(Color::make_rgb(
+                            static_cast<uint8_t>(vals[i + 2]),
+                            static_cast<uint8_t>(vals[i + 3]),
+                            static_cast<uint8_t>(vals[i + 4])));
+                        i += 4;
+                    }
+                }
+                break;
+            }
+            case 59: engine_.sgr_underline_color(Color::make_default()); break;
+            default: break;
+        }
+    }
+}
+
 } // namespace gritty::core

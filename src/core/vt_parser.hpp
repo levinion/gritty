@@ -97,6 +97,7 @@ private:
     int dec_mode_status(int mode) const noexcept;
     void handle_csi(uint8_t final_char);
     void handle_sgr();
+    void handle_sgr_simple(const int* vals, int count);
     void handle_osc();
     void handle_osc99(std::string_view payload);
     void update_default_color(int command, uint32_t rgb);

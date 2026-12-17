@@ -15,6 +15,8 @@ void FontEngine::clear_cache() noexcept {
     transient_bitmap_bytes_ = 0;
     for (auto& row : ascii_glyph_table_)
         for (auto& slot : row) slot = {};
+    for (auto& row : fast_ascii_table_)
+        for (auto& slot : row) slot = {};
     for (int style = 0; style < 4; ++style)
         for (size_t slot = 0; slot < kNonAsciiL1Size; ++slot)
             non_ascii_l1_[style][slot] = {};
@@ -52,6 +54,9 @@ const CachedGlyph* FontEngine::cache_glyph(const GlyphKey& key, CachedGlyph glyp
         }
         auto& old_entry = oldest->second;
         const CachedGlyph* evicted = &old_entry.glyph;
+        for (auto& row : fast_ascii_table_)
+            for (auto& slot : row)
+                if (slot.cached == evicted) slot = {};
         if (old_entry.l1_kind == 1) {
             auto& slot = ascii_glyph_table_[old_entry.l1_style][old_entry.l1_slot];
             if (slot.entry == &old_entry) slot.entry = nullptr;

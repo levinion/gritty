@@ -838,3 +838,91 @@ TEST_CASE("ScreenGrid::insert_cells preserves wide leaders and clears orphaned c
     CHECK(engine.grid().cell(3, 0).attrs.width == 1);
     CHECK(engine.grid().cell(4, 0).codepoint == U'A');
 }
+
+TEST_CASE("Scroll fast-forward matches byte-wise parsing across regions and wraps") {
+    const int cols = 20, rows = 6;
+    std::string crlf;
+    for (int i = 0; i < 800; ++i) {
+        int len = cols + 5;
+        if (i % 5 == 1) len = 2 * cols + 3;
+        else if (i % 5 == 2) len = cols;
+        else if (i % 5 == 3) len = (i % 13) + 1;
+        crlf.append(static_cast<size_t>(len), static_cast<char>('a' + (i % 26)));
+        crlf += "\r\n";
+    }
+    std::string lf;
+    for (int i = 0; i < 1100; ++i) {
+        int len = (i % 7 == 0) ? (3 * cols + 1) : (i % 7 == 1 ? cols + 2 : (i % 11) + 1);
+        lf.append(static_cast<size_t>(len), static_cast<char>('A' + (i % 26)));
+        lf += "\n";
+    }
+    REQUIRE(crlf.size() > 16 * 1024);
+    REQUIRE(lf.size() > 16 * 1024);
+
+    auto compare = [&](const std::string& stream, int top, int bottom, int start_col) {
+        TerminalEngine fast(cols, rows), ref(cols, rows);
+        VtParser fast_parser(fast), ref_parser(ref);
+        fast.set_margins(top, bottom);
+        ref.set_margins(top, bottom);
+        fast.set_cursor_pos(start_col, bottom);
+        ref.set_cursor_pos(start_col, bottom);
+        fast_parser.feed(stream);
+        for (char c : stream)
+            ref_parser.feed(reinterpret_cast<const uint8_t*>(&c), 1);
+
+        CHECK(fast.cursor_col() == ref.cursor_col());
+        CHECK(fast.cursor_row() == ref.cursor_row());
+        CHECK(fast.wrap_pending() == ref.wrap_pending());
+        for (int y = 0; y < rows; ++y) {
+            CHECK(fast.grid().row(y).wrapped == ref.grid().row(y).wrapped);
+            for (int x = 0; x < cols; ++x)
+                CHECK(fast.grid().cell(x, y) == ref.grid().cell(x, y));
+        }
+    };
+
+    compare(crlf, 0, rows - 1, 3);
+    compare(crlf, 2, rows - 1, 7);
+    compare(crlf, 2, 3, 0);
+    compare(lf, 0, rows - 1, cols - 3);
+    compare(lf, 1, rows - 1, cols - 1);
+    compare(lf, 2, 3, 5);
+}
+
+TEST_CASE("Stack CSI fast path matches state-machine parsing and falls back safely") {
+    const std::string stream = [] {
+        std::string s;
+        s += "seed";
+        s += "\x1b[2;3HA\x1b[;4fB\x1b[A\x1b[2B\x1b[3C\x1b[D\x1b[5G\x1b[2d";
+        s += "\x1b[38;5;196;48;2;10;20;30;1;3;4mX\x1b[0m";
+        s += "\x1b[38:2::1:2:3;4:3mY\x1b[0m";
+        s += "\x1b[K\x1b[1K\x1b[2J\x1b[1S\x1b[1T";
+        s += "\x1b[9;9H";
+        s += "\x1b[38;2;11;22;33;58;5;7mZ\x1b[0m";
+        s += "\x1b[";
+        for (int i = 0; i < 18; ++i) s += "1;";
+        s += "mQ";
+        s += "\x1b[38;2;10;";
+        return s;
+    }();
+
+    TerminalEngine fast(12, 5), ref(12, 5);
+    VtParser fast_parser(fast), ref_parser(ref);
+    fast_parser.feed(stream);
+    // Complete the truncated truecolor on the fast side and feed everything
+    // bytewise on the reference side to force the state-machine path.
+    fast_parser.feed("20;30mT");
+    const std::string full = stream + "20;30mT";
+    for (char c : full)
+        ref_parser.feed(reinterpret_cast<const uint8_t*>(&c), 1);
+
+    CHECK(fast.cursor_col() == ref.cursor_col());
+    CHECK(fast.cursor_row() == ref.cursor_row());
+    CHECK(fast.wrap_pending() == ref.wrap_pending());
+    CHECK(fast.current_fg() == ref.current_fg());
+    CHECK(fast.current_bg() == ref.current_bg());
+    CHECK(fast.current_underline_color() == ref.current_underline_color());
+    CHECK(fast.current_attrs() == ref.current_attrs());
+    for (int y = 0; y < 5; ++y)
+        for (int x = 0; x < 12; ++x)
+            CHECK(fast.grid().cell(x, y) == ref.grid().cell(x, y));
+}

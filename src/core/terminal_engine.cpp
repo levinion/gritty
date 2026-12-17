@@ -211,6 +211,7 @@ void TerminalEngine::restore_cursor() {
     wrap_next_ = src.pending_wrap;
     graphic_charsets_ = src.graphic_charsets;
     selected_charset_ = src.selected_charset;
+    sync_template_cell();
     cursor_.col = std::clamp(cursor_.col, 0, cols_ - 1);
     cursor_.row = std::clamp(cursor_.row, 0, rows_ - 1);
     reset_grapheme_state();
@@ -248,7 +249,7 @@ void TerminalEngine::print_char(char32_t cp) {
                 cont.attrs = prev_cell.attrs;
                 cont.attrs.width = 0;
                 cont.extra_idx = 0;
-                row.cells[target_col + 1] = cont;
+                active_grid_->cell(target_col + 1, cursor_.row) = cont;
                 if (target_col + 2 >= cols_) {
                     cursor_.col = cols_ - 1;
                     if (auto_wrap_) wrap_next_ = true;
@@ -257,10 +258,8 @@ void TerminalEngine::print_char(char32_t cp) {
                     wrap_next_ = false;
                 }
                 row.mark_dirty_range(target_col, target_col + 1);
-                row.note_written(target_col + 1);
             } else {
                 row.mark_dirty(target_col);
-                row.note_written(target_col);
             }
             last_grapheme_cp_ = cp;
             return;
@@ -281,7 +280,6 @@ void TerminalEngine::print_char(char32_t cp) {
             prev_cell.extra_idx = active_grid_->intern_cell_extra(extra);
             auto& row = active_grid_->row(cursor_.row);
             row.mark_dirty(target_col);
-            row.note_written(target_col);
         }
         return;
     }
@@ -372,28 +370,31 @@ void TerminalEngine::print_ascii_char(uint8_t ch) {
 
     const int col = cursor_.col;
     auto& r = active_grid_->row(cursor_.row);
-    auto& target = r.cells[col];
-    if (target.attrs.width != 1) {
-        active_grid_->repair_wide_span(col, col, cursor_.row);
-    }
-
-    Cell c;
+    Cell c = template_cell_;
     c.codepoint = static_cast<char32_t>(ch);
-    c.fg = current_fg_;
-    c.bg = current_bg_;
-    c.attrs = current_attrs_;
     c.attrs.width = 1;
-    c.extra_idx = (current_underline_color_.is_default() && current_hyperlink_id_ == 0)
-        ? 0
-        : active_grid_->intern_cell_extra(CellExtra{
+    if (current_underline_color_.is_default() && current_hyperlink_id_ == 0) {
+        c.extra_idx = 0;
+    } else {
+        c.extra_idx = active_grid_->intern_cell_extra(CellExtra{
             .combining_idx = 0,
             .underline_color = current_underline_color_,
             .hyperlink_id = current_hyperlink_id_,
         });
-    if (!cell_equals(target, c)) {
-        target = c;
+    }
+    if (col >= r.valid_cols) {
+        r.materialize_up_to(col);
+        r.cells[col] = c;
+        r.valid_cols = col + 1;
         r.mark_dirty(col);
-        r.note_written(col);
+    } else {
+        if (r.cells[col].attrs.width != 1) {
+            active_grid_->repair_wide_span(col, col, cursor_.row);
+        }
+        if (!cell_equals(r.cells[col], c)) {
+            r.cells[col] = c;
+            r.mark_dirty(col);
+        }
     }
     last_printed_ = c.codepoint;
     if (col + 1 >= cols_) {
@@ -443,121 +444,125 @@ void TerminalEngine::print_ascii_run(std::string_view ascii) {
 
         const size_t chunk = std::min(avail, static_cast<int>(ascii.size() - offset));
         auto& row = active_grid_->row(cursor_.row);
-        if (start < row.clean_from) {
-            active_grid_->repair_wide_span(start, start + static_cast<int>(chunk) - 1, cursor_.row);
-        }
-        const uint16_t extra_idx = (current_underline_color_.is_default() && current_hyperlink_id_ == 0)
+        const int old_valid = row.valid_cols;
+        if (start > old_valid) row.materialize_up_to(start);
+        Cell base = template_cell_;
+        base.fg = current_fg_;
+        base.bg = current_bg_;
+        base.attrs = current_attrs_;
+        base.attrs.width = 1;
+        base.extra_idx = (current_underline_color_.is_default() && current_hyperlink_id_ == 0)
             ? 0
             : active_grid_->intern_cell_extra(CellExtra{
                 .combining_idx = 0,
                 .underline_color = current_underline_color_,
                 .hyperlink_id = current_hyperlink_id_,
             });
-        Cell base;
-        base.fg = current_fg_;
-        base.bg = current_bg_;
-        base.attrs = current_attrs_;
-        base.attrs.width = 1;
-        base.extra_idx = extra_idx;
         auto* cells = row.cells.data();
-        if (start >= row.clean_from) {
+        if (start >= old_valid) {
             for (size_t i = 0; i < chunk; ++i) {
                 Cell cell = base;
                 cell.codepoint = static_cast<unsigned char>(ascii[offset + i]);
                 cells[start + i] = cell;
             }
             const int end = start + static_cast<int>(chunk) - 1;
+            row.valid_cols = end + 1;
             row.mark_dirty_range(start, end);
-            row.note_written(end);
         } else {
-        int dirty_min = cols_, dirty_max = -1;
-        size_t i = 0;
-        using B32 = xsimd::batch<uint32_t>;
-        constexpr size_t N = B32::size;
-        if constexpr (N >= 2 && N % 4 == 0) {
-            const B32 v_fg(base.fg.value);
-            const B32 v_bg(base.bg.value);
-            const B32 v_tail(cell_tail_word(base));
+            const size_t overlap = std::min(chunk, static_cast<size_t>(old_valid - start));
+            active_grid_->repair_wide_span(
+                start, start + static_cast<int>(overlap) - 1, cursor_.row);
+            int dirty_min = cols_, dirty_max = -1;
+            size_t i = 0;
+            using B32 = xsimd::batch<uint32_t>;
+            constexpr size_t N = B32::size;
+            if constexpr (N >= 2 && N % 4 == 0) {
+                const B32 v_fg(base.fg.value);
+                const B32 v_bg(base.bg.value);
+                const B32 v_tail(cell_tail_word(base));
 #if XSIMD_VERSION_MAJOR >= 13
-            // A 4-lane batch holds exactly one Cell. Larger AVX2/AVX-512
-            // batches span multiple Cells, so use the vectorized gather below
-            // instead of a square transpose there.
-            if constexpr (N == 4) {
-                for (; i + N <= chunk; i += N) {
-                    std::array<uint32_t, N> cps{};
-                    std::array<B32, N> matrix{};
-                    for (size_t k = 0; k < N; ++k) {
-                        cps[k] = static_cast<unsigned char>(ascii[offset + i + k]);
-                        matrix[k] = B32::load_unaligned(
-                            reinterpret_cast<const uint32_t*>(cells + start + i + k));
+                if constexpr (N == 4) {
+                    for (; i + N <= overlap; i += N) {
+                        std::array<uint32_t, N> cps{};
+                        std::array<B32, N> matrix{};
+                        for (size_t k = 0; k < N; ++k) {
+                            cps[k] = static_cast<unsigned char>(ascii[offset + i + k]);
+                            matrix[k] = B32::load_unaligned(
+                                reinterpret_cast<const uint32_t*>(cells + start + i + k));
+                        }
+                        xsimd::transpose(matrix.data(), matrix.data() + N);
+                        const B32 v_cp = B32::load_unaligned(cps.data());
+                        auto equal = v_cp == matrix[0];
+                        equal = equal & (v_fg == matrix[1]);
+                        equal = equal & (v_bg == matrix[2]);
+                        equal = equal & (v_tail == matrix[3]);
+                        if (xsimd::all(equal)) continue;
+                        std::array<B32, N> write{};
+                        write[0] = v_cp;
+                        write[1] = v_fg;
+                        write[2] = v_bg;
+                        write[3] = v_tail;
+                        xsimd::transpose(write.data(), write.data() + N);
+                        for (size_t k = 0; k < N; ++k)
+                            write[k].store_unaligned(
+                                reinterpret_cast<uint32_t*>(cells + start + i + k));
+                        dirty_min = std::min(dirty_min, start + static_cast<int>(i));
+                        dirty_max = std::max(dirty_max, start + static_cast<int>(i + N - 1));
                     }
-                    xsimd::transpose(matrix.data(), matrix.data() + N);
-                    const B32 v_cp = B32::load_unaligned(cps.data());
-                    auto equal = v_cp == matrix[0];
-                    equal = equal & (v_fg == matrix[1]);
-                    equal = equal & (v_bg == matrix[2]);
-                    equal = equal & (v_tail == matrix[3]);
-                    if (xsimd::all(equal)) continue;
-                    std::array<B32, N> write{};
-                    write[0] = v_cp;
-                    write[1] = v_fg;
-                    write[2] = v_bg;
-                    write[3] = v_tail;
-                    xsimd::transpose(write.data(), write.data() + N);
-                    for (size_t k = 0; k < N; ++k)
-                        write[k].store_unaligned(
-                            reinterpret_cast<uint32_t*>(cells + start + i + k));
-                    dirty_min = std::min(dirty_min, start + static_cast<int>(i));
-                    dirty_max = std::max(dirty_max, start + static_cast<int>(i + N - 1));
-                }
-            } else
+                } else
 #endif
-            {
-                // xsimd 12 and older lack a portable transpose; AVX2 batches
-                // span multiple Cells. Keep the vectorized comparison and use
-                // scalar AoS loads/stores.
-                std::array<uint32_t, N> cps{};
-                std::array<uint32_t, N> olds{};
-                std::array<uint32_t, N> fgs{};
-                std::array<uint32_t, N> bgs{};
-                std::array<uint32_t, N> tails{};
-                for (; i + N <= chunk; i += N) {
-                    for (size_t k = 0; k < N; ++k) {
-                        cps[k] = static_cast<unsigned char>(ascii[offset + i + k]);
-                        const Cell& existing = cells[start + i + k];
-                        olds[k] = static_cast<uint32_t>(existing.codepoint);
-                        fgs[k] = existing.fg.value;
-                        bgs[k] = existing.bg.value;
-                        tails[k] = cell_tail_word(existing);
+                {
+                    std::array<uint32_t, N> cps{};
+                    std::array<uint32_t, N> olds{};
+                    std::array<uint32_t, N> fgs{};
+                    std::array<uint32_t, N> bgs{};
+                    std::array<uint32_t, N> tails{};
+                    for (; i + N <= overlap; i += N) {
+                        for (size_t k = 0; k < N; ++k) {
+                            cps[k] = static_cast<unsigned char>(ascii[offset + i + k]);
+                            const Cell& existing = cells[start + i + k];
+                            olds[k] = static_cast<uint32_t>(existing.codepoint);
+                            fgs[k] = existing.fg.value;
+                            bgs[k] = existing.bg.value;
+                            tails[k] = cell_tail_word(existing);
+                        }
+                        const B32 v_cp = B32::load_unaligned(cps.data());
+                        auto equal = v_cp == B32::load_unaligned(olds.data());
+                        equal = equal & (v_fg == B32::load_unaligned(fgs.data()));
+                        equal = equal & (v_bg == B32::load_unaligned(bgs.data()));
+                        equal = equal & (v_tail == B32::load_unaligned(tails.data()));
+                        if (xsimd::all(equal)) continue;
+                        for (size_t k = 0; k < N; ++k) {
+                            Cell updated = base;
+                            updated.codepoint = cps[k];
+                            cells[start + i + k] = updated;
+                        }
+                        dirty_min = std::min(dirty_min, start + static_cast<int>(i));
+                        dirty_max = std::max(dirty_max, start + static_cast<int>(i + N - 1));
                     }
-                    const B32 v_cp = B32::load_unaligned(cps.data());
-                    auto equal = v_cp == B32::load_unaligned(olds.data());
-                    equal = equal & (v_fg == B32::load_unaligned(fgs.data()));
-                    equal = equal & (v_bg == B32::load_unaligned(bgs.data()));
-                    equal = equal & (v_tail == B32::load_unaligned(tails.data()));
-                    if (xsimd::all(equal)) continue;
-                    for (size_t k = 0; k < N; ++k) {
-                        Cell updated = base;
-                        updated.codepoint = cps[k];
-                        cells[start + i + k] = updated;
-                    }
-                    dirty_min = std::min(dirty_min, start + static_cast<int>(i));
-                    dirty_max = std::max(dirty_max, start + static_cast<int>(i + N - 1));
                 }
             }
-        }
-        for (; i < chunk; ++i) {
-            base.codepoint = static_cast<unsigned char>(ascii[offset + i]);
-            const int col = start + static_cast<int>(i);
-            if (cell_equals(cells[col], base)) continue;
-            cells[col] = base;
-            dirty_min = std::min(dirty_min, col);
-            dirty_max = std::max(dirty_max, col);
-        }
-        if (dirty_max >= dirty_min) {
-            row.mark_dirty_range(dirty_min, dirty_max);
-            row.note_written(dirty_max);
-        }
+            for (; i < overlap; ++i) {
+                base.codepoint = static_cast<unsigned char>(ascii[offset + i]);
+                const int col = start + static_cast<int>(i);
+                if (cell_equals(cells[col], base)) continue;
+                cells[col] = base;
+                dirty_min = std::min(dirty_min, col);
+                dirty_max = std::max(dirty_max, col);
+            }
+            if (overlap < chunk) {
+                for (size_t k = overlap; k < chunk; ++k) {
+                    Cell cell = base;
+                    cell.codepoint = static_cast<unsigned char>(ascii[offset + k]);
+                    cells[start + k] = cell;
+                }
+                row.valid_cols = start + static_cast<int>(chunk);
+                dirty_min = std::min(dirty_min, start + static_cast<int>(overlap));
+                dirty_max = std::max(dirty_max, start + static_cast<int>(chunk) - 1);
+            }
+            if (dirty_max >= dirty_min) {
+                row.mark_dirty_range(dirty_min, dirty_max);
+            }
         }
         offset += chunk;
         last_printed_ = static_cast<char32_t>(static_cast<unsigned char>(ascii[offset - 1]));
@@ -635,9 +640,10 @@ void TerminalEngine::print_wide_run(std::span<const char32_t> cps) {
         const int slots = remaining / 2;
         const size_t pair_count = std::min(static_cast<size_t>(slots), cps.size() - i);
         size_t written = 0;
-        if (pair_count > 0 && cursor_.col >= row.clean_from) {
+        if (pair_count > 0 && cursor_.col >= row.valid_cols) {
             // Fast path on blank tails: skip wide repair and per-cell equality checks.
             const int start_col = cursor_.col;
+            if (start_col > row.valid_cols) row.materialize_up_to(start_col);
             for (; written < pair_count; ++written, ++i) {
                 const int col = start_col + static_cast<int>(written) * 2;
                 leader.codepoint = cps[i];
@@ -646,11 +652,12 @@ void TerminalEngine::print_wide_run(std::span<const char32_t> cps) {
             }
             last_printed_ = cps[i - 1];
             const int end_col = start_col + static_cast<int>(written) * 2 - 1;
+            row.valid_cols = end_col + 1;
             row.mark_dirty_range(start_col, end_col);
-            row.note_written(end_col);
         } else {
             int dirty_min = cols_, dirty_max = -1;
             if (pair_count > 0) {
+                row.materialize_up_to(std::min(cols_, cursor_.col + static_cast<int>(pair_count) * 2));
                 active_grid_->repair_wide_span(
                     cursor_.col, cursor_.col + static_cast<int>(pair_count) * 2 - 1, cursor_.row);
             }
@@ -671,7 +678,6 @@ void TerminalEngine::print_wide_run(std::span<const char32_t> cps) {
             if (written > 0) last_printed_ = cps[i - 1];
             if (dirty_max >= dirty_min) {
                 row.mark_dirty_range(dirty_min, dirty_max);
-                row.note_written(dirty_max);
             }
         }
 
@@ -688,6 +694,7 @@ void TerminalEngine::print_wide_run(std::span<const char32_t> cps) {
         // the next row instead (two columns never fit in one cell).
         const int col = cols_ - 1;
         if (!auto_wrap_) {
+            row.materialize_up_to(col + 1);
             active_grid_->repair_wide_span(col, col, cursor_.row);
             CellAttributes attrs = current_attrs_;
             attrs.width = 2;
@@ -712,6 +719,7 @@ void TerminalEngine::print_wide_run(std::span<const char32_t> cps) {
             cursor_.col = 0;
             line_feed();
             auto& narrow_row = active_grid_->row(cursor_.row);
+            narrow_row.materialize_up_to(1);
             CellAttributes attrs = current_attrs_;
             attrs.width = 2;
             Cell leader;
@@ -720,10 +728,9 @@ void TerminalEngine::print_wide_run(std::span<const char32_t> cps) {
             leader.bg = current_bg_;
             leader.attrs = attrs;
             leader.extra_idx = extra_idx;
-            if (narrow_row.cells[0] != leader) {
+            if (!cell_equals(narrow_row.cells[0], leader)) {
                 narrow_row.cells[0] = leader;
                 narrow_row.mark_dirty(0);
-                narrow_row.note_written(0);
             }
             last_printed_ = cps[i++];
             cursor_.col = 0;

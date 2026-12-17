@@ -277,25 +277,25 @@ TEST_CASE("Full-screen ring scroll wraps cleanly across partial scrolls and resi
     CHECK(grid.cell(0, 4).codepoint == U' ');
 }
 
-TEST_CASE("clean_from tail tracking handles BCE backgrounds and scroll-overflow skips") {
+TEST_CASE("lazy blank tail handles BCE backgrounds and scroll-overflow skips") {
     ScreenGrid grid(8, 4);
     Cell ch;
     ch.codepoint = U'X';
     grid.set_cell(2, 0, ch);
-    CHECK(grid.row(0).clean_from == 3);
+    CHECK(grid.row(0).valid_cols == 3);
 
-    // BCE scroll with non-default background fills whole cleared row and updates clean_bg.
+    // BCE scroll with non-default background resets the row to a lazy blank tail.
     Cell bce_blank;
     bce_blank.bg = Color::make_indexed(2);
     grid.scroll_up(0, 3, 1, bce_blank);
-    CHECK(grid.row(3).clean_from == 0);
-    CHECK(grid.row(3).clean_bg == bce_blank.bg);
+    CHECK(grid.row(3).valid_cols == 0);
+    CHECK(grid.row(3).blank_cell.bg == bce_blank.bg);
     for (int x = 0; x < 8; ++x) CHECK(grid.cell(x, 3).bg == bce_blank.bg);
 
-    // Next scroll with default bg detects clean_bg mismatch and wipes whole row cleanly.
+    // A later scroll with a different blank cell materialises the old tail as needed.
     Cell def_blank;
     grid.set_cell(0, 3, ch);
-    grid.scroll_up(0, 3, 1); // Recycles row with bce_blank at tail -> row 3 has default blank on row 3? wait: row 2 was scrolled to 1, row 3 was scrolled to 2.
+    grid.scroll_up(0, 3, 1);
     grid.scroll_up(0, 3, 2, def_blank);
     for (int x = 0; x < 8; ++x) CHECK(grid.cell(x, 3).bg.is_default());
 
@@ -329,4 +329,84 @@ TEST_CASE("Full-region scroll drop marks previously queued scroll regions dirty"
         CHECK(grid.row(y).damage_end == 7);
     }
     CHECK(grid.row(5).dirty);
+}
+
+TEST_CASE("Row valid_cols keeps lazy blank tails semantically exact") {
+    ScreenGrid grid(8, 3);
+    Cell blank;
+    grid.clear_rows(0, 0, blank);
+    CHECK(grid.row(0).valid_cols == 0);
+    const ScreenGrid& const_grid = grid;
+    CHECK(const_grid.cell(0, 0).codepoint == U' ');
+    CHECK(grid.row(0).valid_cols == 0);
+
+    Cell a;
+    a.codepoint = U'A';
+    grid.set_cell(5, 0, a);
+    CHECK(grid.row(0).valid_cols == 6);
+    CHECK(grid.cell(0, 0).codepoint == U' ');
+    CHECK(grid.cell(5, 0) == a);
+
+    auto& materialized = grid.cell(7, 0);
+    CHECK(grid.row(0).valid_cols == 8);
+    materialized.codepoint = U'B';
+    CHECK(grid.cell(7, 0).codepoint == U'B');
+
+    Cell bg2;
+    bg2.bg = Color::make_indexed(2);
+    grid.erase_in_line(3, 0, 0, bg2);
+    CHECK(grid.row(0).valid_cols <= 3);
+    CHECK(grid.cell(2, 0).bg.is_default());
+    CHECK(grid.cell(3, 0).bg == bg2.bg);
+    CHECK(grid.cell(7, 0).codepoint == U' ');
+    CHECK(grid.row(0).blank_cell.bg == bg2.bg);
+
+    Cell bg3;
+    bg3.bg = Color::make_indexed(3);
+    grid.erase_in_line(0, 0, 2, bg3);
+    CHECK(grid.row(0).valid_cols == 0);
+    CHECK(grid.row(0).blank_cell.bg == bg3.bg);
+    CHECK(grid.cell(7, 0).bg == bg3.bg);
+
+    ScreenGrid prefix(8, 1);
+    for (int x = 0; x < 8; ++x) prefix.set_cell(x, 0, a);
+    prefix.erase_in_line(4, 0, 1, bg2);
+    for (int x = 0; x <= 4; ++x) CHECK(prefix.cell(x, 0).bg == bg2.bg);
+    for (int x = 5; x < 8; ++x) CHECK(prefix.cell(x, 0).codepoint == U'A');
+
+    ScreenGrid inserted(5, 1);
+    inserted.set_cell(1, 0, a); // lazy tail at 2..4
+    inserted.insert_cells(1, 0, 2);
+    CHECK(inserted.cell(3, 0).codepoint == U'A');
+    CHECK(inserted.cell(4, 0).codepoint == U' ');
+    CHECK(inserted.row(0).valid_cols == 5);
+    inserted.delete_cells(1, 0, 2);
+    CHECK(inserted.cell(1, 0).codepoint == U'A');
+    CHECK(inserted.cell(4, 0).codepoint == U' ');
+
+    ScreenGrid wide(8, 1);
+    Cell leader;
+    leader.codepoint = U'中';
+    leader.attrs.width = 2;
+    Cell cont;
+    cont.codepoint = 0;
+    cont.attrs.width = 0;
+    wide.set_cell(3, 0, leader);
+    wide.set_cell(4, 0, cont);
+    wide.erase_in_line(4, 0, 0, Cell{});
+    CHECK(wide.cell(3, 0).codepoint == U' ');
+    CHECK(wide.cell(3, 0).attrs.width == 1);
+    CHECK(wide.cell(4, 0).attrs.width == 1);
+
+    ScreenGrid resized(8, 2);
+    resized.set_cell(6, 0, a);
+    Cell b;
+    b.codepoint = U'B';
+    resized.set_cell(1, 1, b);
+    resized.resize(4, 3);
+    CHECK(resized.row(0).valid_cols <= 4);
+    CHECK(resized.cell(1, 1).codepoint == U'B');
+    resized.resize(10, 3);
+    CHECK(resized.cell(1, 1).codepoint == U'B');
+    CHECK(resized.cell(9, 0).codepoint == U' ');
 }

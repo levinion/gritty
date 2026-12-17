@@ -13,7 +13,13 @@
 
 namespace gritty::render {
 
-struct TargetView;
+struct TargetView {
+    uint32_t* data{nullptr};
+    int width{0};
+    int height{0};
+    int stride_px{0};
+    bool valid{false};
+};
 
 struct RenderConfig {
     uint32_t default_fg{0xffdddddd};
@@ -37,6 +43,38 @@ struct RenderConfig {
     int clip_y0,
     int clip_x1,
     int clip_y1
+) noexcept;
+
+// Direct A8 blend using a cached raw mask view (already inside the cell).
+[[nodiscard]] bool blend_a8_opaque_over_view(
+    const TargetView& view,
+    uint32_t fg_argb,
+    const uint8_t* mask_data,
+    int mask_stride,
+    int mask_w,
+    int mask_h,
+    int dst_x,
+    int dst_y,
+    int width,
+    int height,
+    int clip_x0,
+    int clip_y0,
+    int clip_x1,
+    int clip_y1
+) noexcept;
+
+// Like blend_a8_opaque_over_view, but the cell background is known to be a
+// solid opaque bg_argb, so framebuffer reads and dst alpha math are avoided.
+[[nodiscard]] bool blend_a8_opaque_over_solid_bg(
+    const TargetView& view,
+    uint32_t fg_argb,
+    uint32_t bg_argb,
+    const uint8_t* mask_data,
+    int mask_stride,
+    int mask_w,
+    int mask_h,
+    int dst_x,
+    int dst_y
 ) noexcept;
 
 class CpuRenderer final {
@@ -266,6 +304,8 @@ private:
         const uint8_t* mask_bits{nullptr};
         int mask_stride{0};
         uint64_t atlas_key{0};
+        uint32_t bg_argb{0};
+        bool solid_bg{false};
         bool mask_ref{false};
     };
     std::vector<BatchGlyph> glyph_batch_;

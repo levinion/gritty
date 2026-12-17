@@ -120,11 +120,14 @@ public:
     void repeat_last_char(int count);
     void scroll_up(int count);
     void scroll_down(int count);
+    [[nodiscard]] bool can_fast_skip_scroll() const noexcept;
+    void apply_fast_scroll_skip(int new_col, bool new_wrap_next) noexcept;
 
     // Cursor access
     [[nodiscard]] int cursor_col() const noexcept { return cursor_.col; }
     [[nodiscard]] int cursor_row() const noexcept { return cursor_.row; }
     [[nodiscard]] bool cursor_visible() const noexcept { return cursor_.visible; }
+    [[nodiscard]] bool wrap_pending() const noexcept { return wrap_next_; }
     [[nodiscard]] CursorShape cursor_shape() const noexcept { return cursor_.shape; }
     [[nodiscard]] bool cursor_blink() const noexcept { return cursor_.blink; }
     void set_cursor_visible(bool v) noexcept { cursor_.visible = v; }
@@ -208,22 +211,26 @@ public:
 
     // SGR (Select Graphic Rendition)
     void sgr_reset();
-    void sgr_bold(bool enable) { current_attrs_.bold = enable; }
-    void sgr_dim(bool enable) { current_attrs_.dim = enable; }
-    void sgr_italic(bool enable) { current_attrs_.italic = enable; }
-    void sgr_underline(UnderlineStyle style) { current_attrs_.underline_style = static_cast<uint16_t>(style); }
-    void sgr_blink(bool enable) { current_attrs_.blink = enable; }
-    void sgr_inverse(bool enable) { current_attrs_.inverse = enable; }
-    void sgr_invisible(bool enable) { current_attrs_.invisible = enable; }
-    void sgr_strikethrough(bool enable) { current_attrs_.strikethrough = enable; }
-    void sgr_fg_color(Color c) { current_fg_ = c; }
-    void sgr_bg_color(Color c) { current_bg_ = c; }
+    void sgr_bold(bool enable) { current_attrs_.bold = enable; template_cell_.attrs.bold = enable; }
+    void sgr_dim(bool enable) { current_attrs_.dim = enable; template_cell_.attrs.dim = enable; }
+    void sgr_italic(bool enable) { current_attrs_.italic = enable; template_cell_.attrs.italic = enable; }
+    void sgr_underline(UnderlineStyle style) {
+        current_attrs_.underline_style = static_cast<uint16_t>(style);
+        template_cell_.attrs.underline_style = static_cast<uint16_t>(style);
+    }
+    void sgr_blink(bool enable) { current_attrs_.blink = enable; template_cell_.attrs.blink = enable; }
+    void sgr_inverse(bool enable) { current_attrs_.inverse = enable; template_cell_.attrs.inverse = enable; }
+    void sgr_invisible(bool enable) { current_attrs_.invisible = enable; template_cell_.attrs.invisible = enable; }
+    void sgr_strikethrough(bool enable) { current_attrs_.strikethrough = enable; template_cell_.attrs.strikethrough = enable; }
+    void sgr_fg_color(Color c) { current_fg_ = c; template_cell_.fg = c; }
+    void sgr_bg_color(Color c) { current_bg_ = c; template_cell_.bg = c; }
     void sgr_underline_color(Color c) { current_underline_color_ = c; }
 
     [[nodiscard]] Color current_fg() const noexcept { return current_fg_; }
     [[nodiscard]] Color current_bg() const noexcept { return current_bg_; }
     [[nodiscard]] Color current_underline_color() const noexcept { return current_underline_color_; }
     [[nodiscard]] CellAttributes current_attrs() const noexcept { return current_attrs_; }
+    [[nodiscard]] const Cell& template_cell() const noexcept { return template_cell_; }
 
     // Modes
     [[nodiscard]] bool auto_wrap() const noexcept { return auto_wrap_; }
@@ -348,6 +355,14 @@ private:
     Color current_underline_color_{Color::make_default()};
     CellAttributes current_attrs_{};
     uint16_t current_hyperlink_id_{0};
+    Cell template_cell_{};
+    void sync_template_cell() noexcept {
+        template_cell_.fg = current_fg_;
+        template_cell_.bg = current_bg_;
+        template_cell_.attrs = current_attrs_;
+        template_cell_.attrs.width = 1;
+        template_cell_.extra_idx = 0;
+    }
 
     bool auto_wrap_{true};
     bool origin_mode_{false};

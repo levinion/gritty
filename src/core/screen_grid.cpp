@@ -40,6 +40,13 @@ void fill_cells(Cell* dst, size_t count, const Cell& value) noexcept {
 
 } // namespace
 
+void Row::materialize_up_to(int end_col) noexcept {
+    if (end_col <= valid_cols) return;
+    end_col = std::min(end_col, static_cast<int>(cells.size()));
+    if (end_col <= valid_cols) return;
+    fill_cells(cells.data() + valid_cols, static_cast<size_t>(end_col - valid_cols), blank_cell);
+    valid_cols = end_col;
+}
 
 ScreenGrid::ScreenGrid(int cols, int rows)
     : cols_(cols), rows_(rows) {
@@ -49,8 +56,8 @@ ScreenGrid::ScreenGrid(int cols, int rows)
         row_order_[y] = static_cast<uint16_t>(y);
         auto& r = row_storage_[y];
         r.cells.resize(cols_);
-        r.clean_from = 0;
-        r.clean_bg = Color::make_default();
+        r.valid_cols = 0;
+        r.blank_cell = Cell{};
         r.mark_all_dirty(cols_);
     }
 }
@@ -79,8 +86,8 @@ void ScreenGrid::resize(int new_cols, int new_rows) {
     for (int y = old_rows; y < new_rows; ++y) {
         Row r;
         r.cells.resize(new_cols);
-        r.clean_from = 0;
-        r.clean_bg = Color::make_default();
+        r.valid_cols = 0;
+        r.blank_cell = Cell{};
         r.mark_all_dirty(new_cols);
         ordered.emplace_back(std::move(r));
     }
@@ -97,11 +104,16 @@ void ScreenGrid::resize(int new_cols, int new_rows) {
     for (int y = 0; y < preserved; ++y) {
         auto& r = row_storage_[y];
         if (r.cells.size() != static_cast<size_t>(cols_)) {
-            if (r.cells.capacity() > 2 * static_cast<size_t>(cols_))
-                std::vector<Cell>(cols_, Cell{}).swap(r.cells);
-            else r.cells.resize(cols_);
+            if (r.cells.capacity() > 2 * static_cast<size_t>(cols_)) {
+                std::vector<Cell> resized(static_cast<size_t>(cols_));
+                const int copy_count = std::min({r.valid_cols, cols_, static_cast<int>(r.cells.size())});
+                std::copy_n(r.cells.begin(), copy_count, resized.begin());
+                r.cells = std::move(resized);
+            } else {
+                r.cells.resize(static_cast<size_t>(cols_));
+            }
         }
-        r.clean_from = cols_;
+        r.valid_cols = std::min(r.valid_cols, cols_);
         r.mark_all_dirty(cols_);
     }
     if (skip > 0) collect_combining_garbage();
@@ -112,47 +124,81 @@ void ScreenGrid::repair_wide_span(int start_col, int end_col, int y) noexcept {
     start_col = std::clamp(start_col, 0, cols_ - 1);
     end_col = std::clamp(end_col, 0, cols_ - 1);
     auto& r = row(y);
-    if (start_col > 0 && r.cells[start_col].attrs.width == 0 &&
+    if (start_col > 0 && start_col < r.valid_cols &&
+        r.cells[start_col].attrs.width == 0 &&
         r.cells[start_col - 1].attrs.width == 2) {
         Cell blank;
         blank.bg = r.cells[start_col - 1].bg;
         r.cells[start_col - 1] = blank;
         r.mark_dirty(start_col - 1);
-        r.note_written(start_col - 1);
     }
-    if (end_col + 1 < cols_ && r.cells[end_col].attrs.width == 2 &&
+    if (end_col + 1 < cols_ && end_col < r.valid_cols &&
+        r.cells[end_col].attrs.width == 2 &&
+        end_col + 1 < r.valid_cols &&
         r.cells[end_col + 1].attrs.width == 0) {
         Cell blank;
         blank.bg = r.cells[end_col + 1].bg;
         r.cells[end_col + 1] = blank;
         r.mark_dirty(end_col + 1);
-        r.note_written(end_col + 1);
     }
 }
 
 void ScreenGrid::set_cell(int x, int y, const Cell& c) noexcept {
     if (x < 0 || x >= cols_ || y < 0 || y >= rows_) return;
     auto& r = row(y);
-    auto& target = r.cells[x];
-    if (target.attrs.width == 2 && x + 1 < cols_ && r.cells[x + 1].attrs.width == 0 &&
-        c.attrs.width != 2) {
-        Cell blank;
-        blank.bg = r.cells[x + 1].bg;
-        r.cells[x + 1] = blank;
-        r.mark_dirty(x + 1);
-        r.note_written(x + 1);
+    if (x < r.valid_cols) {
+        Cell& target = r.cells[static_cast<size_t>(x)];
+        if (target.attrs.width == 1 && c.attrs.width == 1) {
+            if (!cell_equals(target, c)) {
+                target = c;
+                r.mark_dirty(x);
+            }
+            return;
+        }
+        if (target.attrs.width == 2 && x + 1 < cols_ && c.attrs.width != 2) {
+            if (x + 1 < r.valid_cols) {
+                if (r.cells[static_cast<size_t>(x + 1)].attrs.width == 0) {
+                    Cell blank;
+                    blank.bg = r.cells[static_cast<size_t>(x + 1)].bg;
+                    r.cells[static_cast<size_t>(x + 1)] = blank;
+                    r.mark_dirty(x + 1);
+                }
+            } else {
+                r.materialize_up_to(x + 2);
+                if (r.cells[static_cast<size_t>(x + 1)].attrs.width == 0) {
+                    Cell blank;
+                    blank.bg = r.cells[static_cast<size_t>(x + 1)].bg;
+                    r.cells[static_cast<size_t>(x + 1)] = blank;
+                    r.mark_dirty(x + 1);
+                }
+            }
+        }
+        if (target.attrs.width == 0 && c.attrs.width != 0 && x > 0 &&
+            r.cells[static_cast<size_t>(x - 1)].attrs.width == 2) {
+            Cell blank;
+            blank.bg = r.cells[static_cast<size_t>(x - 1)].bg;
+            r.cells[static_cast<size_t>(x - 1)] = blank;
+            r.mark_dirty(x - 1);
+        }
+        if (!cell_equals(target, c)) {
+            target = c;
+            r.mark_dirty(x);
+        }
+        return;
     }
-    if (target.attrs.width == 0 && c.attrs.width != 0 && x > 0 && r.cells[x - 1].attrs.width == 2) {
+    const uint16_t target_width = r.blank_cell.attrs.width;
+    if (target_width == 0 && c.attrs.width != 0 && x > 0 &&
+        x - 1 < r.valid_cols && r.cells[static_cast<size_t>(x - 1)].attrs.width == 2) {
         Cell blank;
-        blank.bg = r.cells[x - 1].bg;
-        r.cells[x - 1] = blank;
+        blank.bg = r.cells[static_cast<size_t>(x - 1)].bg;
+        r.cells[static_cast<size_t>(x - 1)] = blank;
         r.mark_dirty(x - 1);
-        r.note_written(x - 1);
     }
-    if (!cell_equals(target, c)) {
-        target = c;
+    if (!cell_equals(r.blank_cell, c)) {
+        r.materialize_up_to(x);
+        r.cells[static_cast<size_t>(x)] = c;
+        r.valid_cols = x + 1;
         r.mark_dirty(x);
-        r.note_written(x);
     }
 }
 
@@ -172,9 +218,11 @@ uint16_t ScreenGrid::intern_cell_extra(const CellExtra& extra) {
 void ScreenGrid::clear_hyperlink_from_extras(uint16_t hyperlink_id) noexcept {
     if (hyperlink_id == 0) return;
     const auto affected = [&](const Row& row) {
-        for (const auto& cell : row.cells)
+        for (int x = 0; x < row.valid_cols; ++x) {
+            const auto& cell = row.cells[static_cast<size_t>(x)];
             if (cell.extra_idx != 0 &&
                 cell_extras_.get(cell.extra_idx).hyperlink_id == hyperlink_id) return true;
+        }
         return false;
     };
     bool visible_affected = false;
@@ -187,26 +235,22 @@ void ScreenGrid::clear_hyperlink_from_extras(uint16_t hyperlink_id) noexcept {
 }
 
 void ScreenGrid::clear_row(Row& r, const Cell& empty_cell) {
-    // A row recycled by a scroll must not keep a stale wide allocation (for
-    // example after a shrink followed by a delete-lines operation).
+    // Recycle without touching pixels when the blank cell can be represented
+    // by valid_cols == 0 + blank_cell.
     const bool blank = is_pure_blank(empty_cell);
     if (r.cells.size() != static_cast<size_t>(cols_)) {
         if (r.cells.capacity() > 2 * static_cast<size_t>(cols_))
-            std::vector<Cell>(cols_, empty_cell).swap(r.cells);
-        else {
-            r.cells.resize(cols_);
-            fill_cells(r.cells.data(), r.cells.size(), empty_cell);
-        }
-        r.clean_from = blank ? 0 : cols_;
-        r.clean_bg = empty_cell.bg;
-    } else if (blank && empty_cell.bg == r.clean_bg) {
-        const int limit = std::min(r.clean_from, cols_);
-        if (limit > 0) fill_cells(r.cells.data(), static_cast<size_t>(limit), empty_cell);
-        r.clean_from = 0;
+            r.cells = std::vector<Cell>(static_cast<size_t>(cols_));
+        else
+            r.cells.resize(static_cast<size_t>(cols_));
+    }
+    if (blank) {
+        r.valid_cols = 0;
+        r.blank_cell = empty_cell;
     } else {
-        fill_cells(r.cells.data(), r.cells.size(), empty_cell);
-        r.clean_from = blank ? 0 : cols_;
-        r.clean_bg = empty_cell.bg;
+        fill_cells(r.cells.data(), static_cast<size_t>(cols_), empty_cell);
+        r.valid_cols = cols_;
+        r.blank_cell = empty_cell;
     }
     r.wrapped = false;
     r.mark_all_dirty(cols_);
@@ -326,54 +370,44 @@ void ScreenGrid::scroll_down(int top, int bottom, int count, const Cell& empty_c
     record_scroll(top, bottom, -count);
 }
 
+
+void ScreenGrid::clear_rows(int top, int bottom, const Cell& empty_cell) {
+    top = std::max(0, top);
+    bottom = std::min(rows_ - 1, bottom);
+    for (int y = top; y <= bottom; ++y) clear_row(row(y), empty_cell);
+}
+
 void ScreenGrid::erase_in_line(int x, int y, int mode, const Cell& empty_cell) {
-    if (y < 0 || y >= rows_) return;
+    if (y < 0 || y >= rows_ || mode < 0 || mode > 2) return;
     x = std::clamp(x, 0, cols_ - 1);
     auto& r = row(y);
-
-    int start = 0;
-    int end = 0;
-
+    int start = 0, end = 0;
     switch (mode) {
-        case 0: // Cursor to end of line
-            start = x;
-            end = cols_ - 1;
-            break;
-        case 1: // Start of line to cursor
-            start = 0;
-            end = x;
-            break;
-        case 2: // Entire line
-            start = 0;
-            end = cols_ - 1;
-            break;
-        default:
-            return;
+        case 0: start = x; end = cols_ - 1; break;
+        case 1: start = 0; end = x; break;
+        case 2: start = 0; end = cols_ - 1; break;
+        default: return;
     }
-
     repair_wide_span(start, end, y);
     const bool blank = is_pure_blank(empty_cell);
-    if (end == cols_ - 1 && blank && empty_cell.bg == r.clean_bg) {
-        const int fill_end = std::min(cols_, r.clean_from);
-        if (fill_end > start) {
-            fill_cells(r.cells.data() + start, static_cast<size_t>(fill_end - start), empty_cell);
+    if (blank && start == 0 && end == cols_ - 1) {
+        clear_row(r, empty_cell);
+        return;
+    }
+    if (blank && end == cols_ - 1) {
+        if (start >= r.valid_cols) {
+            if (!cell_equals(r.blank_cell, empty_cell)) {
+                r.materialize_up_to(start);
+            }
         }
-        r.clean_from = std::min(r.clean_from, start);
+        r.valid_cols = std::min(r.valid_cols, start);
+        r.blank_cell = empty_cell;
     } else {
+        r.materialize_up_to(end + 1);
         fill_cells(r.cells.data() + start, static_cast<size_t>(end - start + 1), empty_cell);
-        if (start == 0 && end == cols_ - 1 && blank) {
-            r.clean_from = 0;
-            r.clean_bg = empty_cell.bg;
-        } else if (end == cols_ - 1) {
-            r.clean_from = cols_;
-        } else {
-            r.note_written(end);
-        }
     }
     r.mark_dirty_range(start, end);
-    if (mode == 2 || (mode == 0 && x == 0)) {
-        r.wrapped = false;
-    }
+    if (mode == 2 || (mode == 0 && x == 0)) r.wrapped = false;
 }
 
 void ScreenGrid::erase_in_display(int x, int y, int mode, const Cell& empty_cell) {
@@ -417,6 +451,7 @@ void ScreenGrid::insert_cells(int x, int y, int count, const Cell& empty_cell) {
     if (y < 0 || y >= rows_ || x < 0 || x >= cols_ || count <= 0) return;
     count = std::min(count, cols_ - x);
     auto& r = row(y);
+    r.materialize_up_to(cols_);
     if (r.cells[x].attrs.width == 0) {
         if (x > 0 && r.cells[x - 1].attrs.width == 2) {
             Cell blank;
@@ -445,13 +480,14 @@ void ScreenGrid::insert_cells(int x, int y, int count, const Cell& empty_cell) {
         r.cells[i] = empty_cell;
         r.mark_dirty(i);
     }
-    r.clean_from = cols_;
+    r.valid_cols = cols_;
 }
 
 void ScreenGrid::delete_cells(int x, int y, int count, const Cell& empty_cell) {
     if (y < 0 || y >= rows_ || x < 0 || x >= cols_ || count <= 0) return;
     count = std::min(count, cols_ - x);
     auto& r = row(y);
+    r.materialize_up_to(cols_);
     repair_wide_span(x, x, y);
     if (x + count < cols_ && r.cells[x + count].attrs.width == 0) {
         Cell blank;
@@ -468,7 +504,7 @@ void ScreenGrid::delete_cells(int x, int y, int count, const Cell& empty_cell) {
         r.cells[i] = empty_cell;
         r.mark_dirty(i);
     }
-    r.clean_from = cols_;
+    r.valid_cols = cols_;
 }
 
 void ScreenGrid::mark_all_dirty() noexcept {
@@ -516,7 +552,10 @@ void ScreenGrid::collect_combining_garbage(uint32_t preserve) {
     combining_store_.mark(preserve);
 
     const auto mark_row = [this](const Row& r) {
-        for (const auto& cell : r.cells) cell_extras_.mark(cell.extra_idx);
+        for (int x = 0; x < r.valid_cols; ++x) {
+            const auto& cell = r.cells[static_cast<size_t>(x)];
+            cell_extras_.mark(cell.extra_idx);
+        }
     };
     for (const auto& r : row_storage_) mark_row(r);
     cell_extras_.mark_combining(combining_store_);

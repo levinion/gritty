@@ -83,6 +83,152 @@ WideRun common_wide_run(const uint8_t* data, size_t length, char32_t* out, size_
     return result;
 }
 
+// Returns the length of a leading run consisting only of printable ASCII,
+// CR, and LF. Used to fast-forward scroll overflow without touching the grid.
+size_t plain_scroll_span(const uint8_t* data, size_t length) {
+    using B8 = xsimd::batch<uint8_t>;
+    constexpr size_t N = B8::size;
+    size_t i = 0;
+    if constexpr (N >= 8) {
+        const B8 lo(0x20), hi(0x7e), cr('\r'), lf('\n');
+        for (; i + 2 * N <= length; i += 2 * N) {
+            auto allowed = [&](const B8& v) {
+                return ((v >= lo) & (v <= hi)) | (v == cr) | (v == lf);
+            };
+            const uint8_t* p = data + i;
+            auto bad0 = ~allowed(B8::load_unaligned(p));
+            auto bad1 = ~allowed(B8::load_unaligned(p + N));
+            if (xsimd::any(bad0 | bad1)) {
+                const uint64_t bits0 = bad0.mask();
+                if (bits0 != 0) return i + static_cast<size_t>(std::countr_zero(bits0));
+                return i + N + static_cast<size_t>(std::countr_zero(bad1.mask()));
+            }
+        }
+        for (; i + N <= length; i += N) {
+            const B8 v = B8::load_unaligned(data + i);
+            const auto bad = ~(((v >= lo) & (v <= hi)) | (v == cr) | (v == lf));
+            if (xsimd::any(bad)) return i + static_cast<size_t>(std::countr_zero(bad.mask()));
+        }
+    }
+    while (i < length) {
+        const uint8_t b = data[i];
+        if (!(b >= 0x20 && b <= 0x7e) && b != '\r' && b != '\n') break;
+        ++i;
+    }
+    return i;
+}
+
+void advance_printable_state(size_t count, int& col, bool& wrap, int cols) noexcept {
+    if (count == 0 || cols <= 0) return;
+    if (wrap) {
+        col = 0;
+        wrap = false;
+    }
+    const int avail = cols - col;
+    if (count < static_cast<size_t>(avail)) {
+        col += static_cast<int>(count);
+        wrap = false;
+        return;
+    }
+    if (count == static_cast<size_t>(avail)) {
+        col = cols - 1;
+        wrap = true;
+        return;
+    }
+    count -= static_cast<size_t>(avail);
+    const size_t full = count / static_cast<size_t>(cols);
+    const size_t rem = count % static_cast<size_t>(cols);
+    if (rem == 0) {
+        col = cols - 1;
+        wrap = true;
+    } else {
+        col = static_cast<int>(rem);
+        wrap = false;
+    }
+    (void)full;
+}
+
+struct FastScrollSkip {
+    bool ok{false};
+    size_t resume{0};
+    int col{0};
+    bool wrap{false};
+};
+
+FastScrollSkip find_fast_scroll_skip(
+    const TerminalEngine& engine, const uint8_t* data, size_t length
+) {
+    const int rows = engine.rows();
+    const int cols = engine.cols();
+    const int top = engine.margin_top();
+    const int bottom = engine.margin_bottom();
+    const int region_rows = bottom - top + 1;
+    if (rows <= 0 || cols <= 0 || region_rows <= 0) return {};
+    if (length < 2048) return {};
+
+    const size_t span_len = plain_scroll_span(data, length);
+    if (span_len <= 2048) return {};
+    const bool has_cr = std::memchr(data, '\r', span_len) != nullptr;
+    if (!has_cr && std::memchr(data, '\n', span_len) == nullptr) return {};
+    size_t run_len = 0;
+    long long breaks = 0;
+    long long printables_right = 0;
+    size_t resume = 0;
+    int new_col = 0;
+    bool new_wrap = false;
+    bool found = false;
+
+    for (size_t pos = span_len; pos-- > 0;) {
+        const uint8_t b = data[pos];
+        if (b >= 0x20 && b <= 0x7e) {
+            ++run_len;
+            continue;
+        }
+        const long long wraps = run_len > 0
+            ? static_cast<long long>((run_len - 1) / static_cast<size_t>(cols))
+            : 0;
+        const long long tail_breaks = breaks + wraps;
+        const long long tail_printables = printables_right + static_cast<long long>(run_len);
+        const size_t candidate = pos + 1;
+        const bool boundary = has_cr ? (b == '\r') : (b == '\n');
+        if (boundary && tail_breaks >= region_rows &&
+            tail_printables > 0 && candidate >= 2048) {
+            resume = candidate;
+            found = true;
+            break;
+        }
+        breaks = tail_breaks + (b == '\n' ? 1 : 0);
+        printables_right = tail_printables;
+        run_len = 0;
+    }
+    if (!found) return {};
+
+    if (has_cr) {
+        new_col = 0;
+        new_wrap = false;
+    } else {
+        new_col = engine.cursor_col();
+        new_wrap = engine.wrap_pending();
+        size_t pos = 0;
+        while (pos < resume) {
+            const uint8_t b = data[pos];
+            if (b == '\n') {
+                new_wrap = false;
+                ++pos;
+            } else if (b == '\r') {
+                new_col = 0;
+                new_wrap = false;
+                ++pos;
+            } else {
+                const size_t start = pos;
+                while (pos < resume && data[pos] >= 0x20 && data[pos] <= 0x7e) ++pos;
+                advance_printable_state(pos - start, new_col, new_wrap, cols);
+            }
+        }
+    }
+    return FastScrollSkip{true, resume, new_col, new_wrap};
+}
+
 // Returns the length of a payload run containing no terminal control byte.
 size_t string_payload_run(const uint8_t* data, size_t length, bool osc) {
     using B8 = xsimd::batch<uint8_t>;
@@ -151,6 +297,17 @@ void VtParser::feed(std::string_view data) {
 
 void VtParser::feed(const uint8_t* data, size_t length) {
     size_t i = 0;
+    if (state_ == ParserState::Ground && utf8_state_ == 0 && length >= 2048 &&
+        engine_.can_fast_skip_scroll()) {
+        const size_t probe = std::min<size_t>(length, 64);
+        if (std::memchr(data, '\n', probe) || std::memchr(data, '\r', probe)) {
+            const auto skip = find_fast_scroll_skip(engine_, data, length);
+            if (skip.ok) {
+                engine_.apply_fast_scroll_skip(skip.col, skip.wrap);
+                i = skip.resume;
+            }
+        }
+    }
     while (i < length) {
         const bool in_string = state_ == ParserState::OscString ||
             state_ == ParserState::DcsString || state_ == ParserState::ApcString ||
@@ -212,6 +369,60 @@ void VtParser::feed(const uint8_t* data, size_t length) {
             // re-entering process_byte() once per parameter byte. Any incomplete
             // or unusual sequence is left untouched for the normal state machine.
             if (b == 0x1b && i + 2 < length && data[i + 1] == '[') {
+                const uint8_t first = data[i + 2];
+                if (!(first >= '<' && first <= '?')) {
+                    int vals[16];
+                    int count = 0;
+                    int cur = -1;
+                    size_t k = i + 2;
+                    bool handled = false;
+                    while (k < length) {
+                        const uint8_t byte = data[k];
+                        if (byte >= '0' && byte <= '9') {
+                            const int next = (cur < 0 ? 0 : cur) * 10 + (byte - '0');
+                            cur = next > 65535 ? 65535 : next;
+                            ++k;
+                            continue;
+                        }
+                        if (byte == ';') {
+                            if (count >= 16) break;
+                            vals[count++] = cur;
+                            cur = -1;
+                            ++k;
+                            continue;
+                        }
+                        if (byte < 0x40 || byte > 0x7e) break;
+                        if (count >= 16) break;
+                        if (count > 0 || cur >= 0) vals[count++] = cur;
+                        const auto p = [&](int idx, int fallback) {
+                            return idx < count && vals[idx] > 0 ? vals[idx] : fallback;
+                        };
+                        bool known = true;
+                        switch (byte) {
+                            case 'H': case 'f':
+                                engine_.set_cursor_pos(p(1, 1) - 1, p(0, 1) - 1);
+                                break;
+                            case 'A': engine_.move_cursor_up(p(0, 1)); break;
+                            case 'B': case 'e': engine_.move_cursor_down(p(0, 1)); break;
+                            case 'C': case 'a': engine_.move_cursor_forward(p(0, 1)); break;
+                            case 'D': engine_.move_cursor_backward(p(0, 1)); break;
+                            case 'G': case '`': engine_.set_cursor_col(p(0, 1) - 1); break;
+                            case 'd': engine_.set_cursor_row(p(0, 1) - 1); break;
+                            case 'J': engine_.erase_in_display(p(0, 0)); break;
+                            case 'K': engine_.erase_in_line(p(0, 0)); break;
+                            case 'S': engine_.scroll_up(p(0, 1)); break;
+                            case 'T': engine_.scroll_down(p(0, 1)); break;
+                            case 'm': handle_sgr_simple(vals, count); break;
+                            default: known = false; break;
+                        }
+                        if (!known) break;
+                        state_ = ParserState::Ground;
+                        i = k + 1;
+                        handled = true;
+                        break;
+                    }
+                    if (handled) continue;
+                }
                 clear_sequence();
                 size_t j = i + 2;
                 const uint8_t lead = data[j];

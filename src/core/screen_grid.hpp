@@ -17,13 +17,14 @@ struct Row {
     bool dirty{true};
     int damage_start{0};
     int damage_end{-1};
-    // Every cell at x >= clean_from equals blank(clean_bg). Lets clear_row() and
-    // end-of-line erases skip touching untouched right-hand tails during scrolling.
-    int clean_from{0};
-    Color clean_bg{Color::make_default()};
+    // Cells [0, valid_cols) are physically valid; trailing cells are logically
+    // all equal to blank_cell (lazy clear without filling memory).
+    int valid_cols{0};
+    Cell blank_cell{};
 
-    void note_written(int end_col) noexcept {
-        if (end_col + 1 > clean_from) clean_from = end_col + 1;
+    void materialize_up_to(int end_col) noexcept;
+    [[nodiscard]] const Cell& cell_at(int x) const noexcept {
+        return x < valid_cols ? cells[static_cast<size_t>(x)] : blank_cell;
     }
 
     void mark_dirty(int col) noexcept {
@@ -94,8 +95,15 @@ public:
     [[nodiscard]] const Row& row(int y) const noexcept { return row_storage_[physical_row(y)]; }
     [[nodiscard]] Row& row(int y) noexcept { return row_storage_[physical_row(y)]; }
 
-    [[nodiscard]] const Cell& cell(int x, int y) const noexcept { return row_storage_[physical_row(y)].cells[x]; }
-    [[nodiscard]] Cell& cell(int x, int y) noexcept { return row_storage_[physical_row(y)].cells[x]; }
+    [[nodiscard]] const Cell& cell(int x, int y) const noexcept {
+        const auto& r = row_storage_[physical_row(y)];
+        return x < r.valid_cols ? r.cells[static_cast<size_t>(x)] : r.blank_cell;
+    }
+    [[nodiscard]] Cell& cell(int x, int y) noexcept {
+        auto& r = row_storage_[physical_row(y)];
+        if (x >= r.valid_cols) r.materialize_up_to(x + 1);
+        return r.cells[static_cast<size_t>(x)];
+    }
 
     void set_cell(int x, int y, const Cell& c) noexcept;
     // Clear the paired half when overwriting or slicing a wide character.
@@ -116,6 +124,8 @@ public:
     // Scroll region manipulation
     void scroll_up(int top, int bottom, int count, const Cell& empty_cell = Cell{});
     void scroll_down(int top, int bottom, int count, const Cell& empty_cell = Cell{});
+    void clear_rows(int top, int bottom, const Cell& empty_cell);
+    void drop_scrolls();
 
     // Pending pixel shifts, consumed by the renderer exactly once. Like foot's
     // scroll_damage list, several regions may shift in one frame (split panes);
@@ -171,7 +181,6 @@ private:
     void normalize_row_order() noexcept;
     void clear_row(Row& row, const Cell& empty_cell);
     void record_scroll(int top, int bottom, int rows);
-    void drop_scrolls();
     std::vector<ScrollOp> scroll_ops_;
     size_t max_scroll_ops_{8};
     int cols_;

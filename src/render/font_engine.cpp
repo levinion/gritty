@@ -300,6 +300,32 @@ const CachedGlyph* FontEngine::cached_or_rasterize(const GlyphKey& key, GlyphCac
     return rasterize_glyph(key.face_idx, key.glyph_index, key.bold, key.italic, entry_out, constrain_icon);
 }
 
+void FontEngine::refresh_fast_ascii(char32_t cp, bool bold, bool italic,
+                                     GlyphCacheEntry* entry) noexcept {
+    if (cp < 0x20 || cp > 0x7e) return;
+    const size_t style = static_cast<size_t>(bold) * 2 + (italic ? 1 : 0);
+    auto& slot = fast_ascii_table_[style][static_cast<size_t>(cp - 0x20)];
+    if (!entry) {
+        slot = {};
+        return;
+    }
+    const CachedGlyph& g = entry->glyph;
+    FastAsciiGlyph fast;
+    fast.mask_bits = g.mask_bits;
+    fast.mask_stride = static_cast<int16_t>(g.mask_stride);
+    fast.width = static_cast<int16_t>(g.width);
+    fast.height = static_cast<int16_t>(g.height);
+    fast.bearing_x = static_cast<int16_t>(g.bearing_x);
+    fast.bearing_y = static_cast<int16_t>(g.bearing_y);
+    const int top = metrics_.ascent - g.bearing_y;
+    fast.fits_cell = !g.is_color && !g.is_subpixel && g.mask_bits &&
+        g.width > 0 && g.height > 0 &&
+        g.bearing_x >= 0 && g.bearing_x + g.width <= metrics_.cell_width &&
+        top >= 0 && top + g.height <= metrics_.cell_height;
+    fast.cached = &g;
+    slot = fast;
+}
+
 const CachedGlyph* FontEngine::get_glyph(char32_t cp, bool bold, bool italic) {
     if (faces_.empty()) return nullptr;
     if (transient_bitmap_bytes_ != 0 || transient_glyph_.mask.valid()) {
@@ -314,6 +340,8 @@ const CachedGlyph* FontEngine::get_glyph(char32_t cp, bool bold, bool italic) {
         if (l1.entry) {
             ++cache_hits_;
             if (!l1.entry->referenced) l1.entry->referenced = true;
+            if (!fast_ascii_table_[style][slot].cached)
+                refresh_fast_ascii(cp, bold, italic, l1.entry);
             return &l1.entry->glyph;
         }
     } else if (cp > 0x7e) {
@@ -332,6 +360,8 @@ const CachedGlyph* FontEngine::get_glyph(char32_t cp, bool bold, bool italic) {
         .bold = bold,
         .italic = italic
     }, &entry, is_nerd_font_icon(cp));
+    if (cp >= 0x20 && cp <= 0x7e)
+        refresh_fast_ascii(cp, bold, italic, entry);
     if (entry) {
         if (cp >= 0x20 && cp <= 0x7e) {
             const auto slot = static_cast<uint16_t>(cp - 0x20);
@@ -669,7 +699,7 @@ const CachedGlyph* FontEngine::rasterize_glyph(uint16_t face_idx, uint32_t glyph
 
     if (cached.mask.valid()) {
         cached.mask_bits = reinterpret_cast<const uint8_t*>(cached.mask.data());
-        cached.mask_stride = cached.mask.stride();
+        cached.mask_stride = static_cast<int16_t>(cached.mask.stride());
     }
 
     GlyphKey key{

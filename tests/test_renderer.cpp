@@ -1340,7 +1340,7 @@ TEST_CASE("Dynamic solid source keeps premultiplied alpha exact") {
     cfg.default_bg = 0xff000000;
     cfg.render_cursor = false;
     TerminalEngine engine(1, 1);
-    engine.grid().row(0).cells[0].codepoint = U'M';
+    engine.grid().cell(0, 0).codepoint = U'M';
 
     const int width = fonts.metrics().cell_width;
     const int height = fonts.metrics().cell_height;
@@ -1819,4 +1819,42 @@ TEST_CASE("Incremental redraw after italic/bold/diagonal cells leaves no stray p
             REQUIRE(target.data()[i] == reference.data()[i]);
         }
     }
+}
+
+TEST_CASE("Solid-background A8 blend matches opaque view blend bit for bit") {
+    const int w = 17, h = 5;
+    const int mask_stride = w + 3;
+    std::vector<uint8_t> mask(static_cast<size_t>(mask_stride) * h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            mask[static_cast<size_t>(y) * mask_stride + x] =
+                static_cast<uint8_t>((x * 37 + y * 53 + 11) & 255);
+    mask[0] = 0;
+    mask[1] = 255;
+
+    gritty::util::PixmanImage a(pixman_image_create_bits(
+        PIXMAN_a8r8g8b8, w, h, nullptr, 0));
+    gritty::util::PixmanImage b(pixman_image_create_bits(
+        PIXMAN_a8r8g8b8, w, h, nullptr, 0));
+    const uint32_t fg = 0xffa0b0c0u;
+    const uint32_t bg = 0xff203040u;
+    const int stride = a.stride() / 4;
+    for (int i = 0; i < stride * h; ++i) {
+        a.data()[i] = bg;
+        b.data()[i] = bg;
+    }
+    const TargetView view_a{a.data(), w, h, stride, true};
+    const TargetView view_b{b.data(), w, h, stride, true};
+    REQUIRE(blend_a8_opaque_over_solid_bg(
+        view_a, fg, bg, mask.data(), mask_stride, w, h, 0, 0));
+    REQUIRE(blend_a8_opaque_over_view(
+        view_b, fg, mask.data(), mask_stride, w, h, 0, 0, w, h,
+        0, 0, w, h));
+    CHECK(std::memcmp(a.data(), b.data(),
+        static_cast<size_t>(stride) * h * sizeof(uint32_t)) == 0);
+
+    CHECK_FALSE(blend_a8_opaque_over_solid_bg(
+        view_a, 0x80a0b0c0u, bg, mask.data(), mask_stride, w, h, 0, 0));
+    CHECK_FALSE(blend_a8_opaque_over_solid_bg(
+        view_a, fg, 0x80203040u, mask.data(), mask_stride, w, h, 0, 0));
 }

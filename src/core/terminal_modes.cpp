@@ -35,6 +35,26 @@ void TerminalEngine::scroll_down(int count) {
     scroll_images(margin_top_, margin_bottom_, -count);
 }
 
+bool TerminalEngine::can_fast_skip_scroll() const noexcept {
+    return cursor_.row == margin_bottom_ &&
+        auto_wrap_ && !insert_mode_ && !graphic_charsets_[selected_charset_] &&
+        images_.empty() && kitty_graphics_.virtual_placements().empty() &&
+        margin_top_ >= 0 && margin_bottom_ >= margin_top_ && margin_bottom_ < rows_;
+}
+
+void TerminalEngine::apply_fast_scroll_skip(int new_col, bool new_wrap_next) noexcept {
+    active_grid_->drop_scrolls();
+    Cell blank;
+    blank.bg = current_bg_;
+    active_grid_->clear_rows(margin_top_, margin_bottom_, blank);
+    for (int y = margin_top_; y <= margin_bottom_; ++y)
+        active_grid_->row(y).mark_all_dirty(cols_);
+    cursor_.col = std::clamp(new_col, 0, cols_ - 1);
+    cursor_.row = margin_bottom_;
+    wrap_next_ = new_wrap_next;
+    reset_grapheme_state();
+}
+
 void TerminalEngine::reset() {
     clear_images();
     kitty_graphics_.clear();
@@ -210,6 +230,7 @@ void TerminalEngine::sgr_reset() {
     current_bg_ = Color::make_default();
     current_underline_color_ = Color::make_default();
     current_attrs_ = CellAttributes{};
+    sync_template_cell();
 }
 
 void TerminalEngine::save_dec_mode(int mode, bool value) {

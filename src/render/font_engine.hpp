@@ -49,14 +49,6 @@ struct ShapedCluster {
 struct CachedGlyph {
     util::PixmanImage mask;
     const uint8_t* mask_bits{nullptr};
-    int mask_stride{0};
-    int bearing_x{0};
-    int bearing_y{0};
-    int width{0};
-    int height{0};
-    bool is_subpixel{false};
-    // Straight-colour emoji bitmaps are their own source image, not a mask.
-    bool is_color{false};
 
     // Stable atlas key; mask pointers can be reused after glyph-cache eviction.
     uint64_t atlas_key{0};
@@ -64,7 +56,26 @@ struct CachedGlyph {
     // Owned by the renderer's glyph atlas, not by the glyph cache. Generation
     // invalidates handles after an atlas rebuild.
     mutable const void* atlas_handle{nullptr};
+    int bearing_x{0};
+    int bearing_y{0};
+    int width{0};
+    int height{0};
     mutable uint32_t atlas_generation{0};
+    int16_t mask_stride{0};
+    // Straight-colour emoji bitmaps are their own source image, not a mask.
+    bool is_subpixel{false};
+    bool is_color{false};
+};
+
+struct FastAsciiGlyph {
+    const uint8_t* mask_bits{nullptr};
+    int16_t mask_stride{0};
+    int16_t width{0};
+    int16_t height{0};
+    int16_t bearing_x{0};
+    int16_t bearing_y{0};
+    bool fits_cell{false};
+    const CachedGlyph* cached{nullptr};
 };
 
 struct GlyphKey {
@@ -140,6 +151,13 @@ public:
     // Resolve and retrieve a glyph. Consume the result before the next lookup:
     // cache misses may evict old entries; oversized glyphs use one transient slot.
     const CachedGlyph* get_glyph(char32_t cp, bool bold, bool italic);
+    [[nodiscard]] const FastAsciiGlyph* fast_ascii_glyph(
+        char32_t cp, bool bold, bool italic) const noexcept {
+        if (cp < 0x20 || cp > 0x7e) return nullptr;
+        const size_t style = static_cast<size_t>(bold) * 2 + (italic ? 1 : 0);
+        const auto& slot = fast_ascii_table_[style][static_cast<size_t>(cp - 0x20)];
+        return slot.cached ? &slot : nullptr;
+    }
     // Glyph by index, used for shaped clusters where the codepoint mapping has
     // already been resolved by HarfBuzz.
     const CachedGlyph* glyph_for_index(uint16_t face_idx, uint32_t glyph_index, bool bold, bool italic);
@@ -183,6 +201,7 @@ private:
     [[nodiscard]] CharIndex resolve_char(char32_t cp, bool bold = false, bool italic = false);
     const CachedGlyph* cached_or_rasterize(const GlyphKey& key, GlyphCacheEntry** entry_out = nullptr,
                                              bool constrain_icon = false);
+    void refresh_fast_ascii(char32_t cp, bool bold, bool italic, GlyphCacheEntry* entry) noexcept;
     LoadedFace* face_for_idx(uint16_t face_idx) noexcept;
     bool open_fallback(LoadedFace& face);
     bool update_size_and_dpi(double pt_size, unsigned int dpi);
@@ -244,6 +263,7 @@ private:
         GlyphCacheEntry* entry{nullptr};
     };
     mutable AsciiGlyphSlot ascii_glyph_table_[4][95]{};
+    FastAsciiGlyph fast_ascii_table_[4][95]{};
     // 4096-slot interleaved L1 for non-ASCII codepoints. The folded index can
     // collide, so the parallel cp tag validates the hit.
     static constexpr size_t kNonAsciiL1Size = 4096;
