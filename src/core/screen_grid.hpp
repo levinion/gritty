@@ -128,6 +128,9 @@ public:
         last_dropped_top_ = -1;
         last_dropped_bottom_ = -1;
     }
+    [[nodiscard]] const std::vector<ScrollOp>& pending_scrolls() const noexcept {
+        return scroll_ops_;
+    }
     [[nodiscard]] bool has_pending_scroll() const noexcept { return !scroll_ops_.empty(); }
     void clear_pending_scroll() noexcept {
         scroll_ops_.clear();

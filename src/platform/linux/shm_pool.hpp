@@ -40,7 +40,10 @@ public:
     [[nodiscard]] bool opaque() const noexcept;
 
     void resize(int width, int height);
-    pixman_image_t* get_back_buffer(bool skip_baseline_copy = false);
+    pixman_image_t* get_back_buffer(
+        bool skip_baseline_copy = false,
+        const util::PixmanRegion* overwrite_region = nullptr);
+    [[nodiscard]] pixman_image_t* displayed_image() const noexcept;
     // Marks the current frame attached/busy and returns its wl_buffer. Returns
     // nullptr in headless mode (shm == nullptr) while still advancing the pool
     // state so tests exercise the same backpressure rules.

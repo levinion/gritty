@@ -139,6 +139,10 @@ struct WaylandSurfaceState {
     bool frame_ready_posted_{false};
     bool retry_on_release_{false};
     bool pending_scale_refresh_{false};
+    int opaque_region_w_{-1};
+    int opaque_region_h_{-1};
+    bool opaque_region_transparent_{false};
+    bool opaque_region_valid_{false};
 
     xdg_activation_token_v1* activation_token{nullptr};
     IWindowSurface::MouseReportingProvider mouse_reporting_provider;
@@ -171,7 +175,9 @@ struct WaylandSurfaceState {
     }
 
     void resize(int pixel_width, int pixel_height, double scale);
-    [[nodiscard]] pixman_image_t* get_back_buffer(bool full_redraw);
+    [[nodiscard]] pixman_image_t* get_back_buffer(
+        bool full_redraw, const util::PixmanRegion* overwrite_region = nullptr);
+    [[nodiscard]] pixman_image_t* displayed_buffer() const noexcept;
     bool request_frame();
     void present(const util::PixmanRegion& damage);
     void on_frame_done(wl_callback* callback);
@@ -462,15 +468,21 @@ void WaylandSurfaceState::resize(int pixel_width, int pixel_height, double scale
     scale_ = requested_scale;
 }
 
-pixman_image_t* WaylandSurfaceState::get_back_buffer(bool full_redraw) {
+pixman_image_t* WaylandSurfaceState::get_back_buffer(
+    bool full_redraw, const util::PixmanRegion* overwrite_region
+) {
     if (!ready) return nullptr;
-    pixman_image_t* image = buffers.get_back_buffer(full_redraw);
+    pixman_image_t* image = buffers.get_back_buffer(full_redraw, overwrite_region);
     if (!image) {
         retry_on_release_ = true;
         return nullptr;
     }
     retry_on_release_ = false;
     return image;
+}
+
+pixman_image_t* WaylandSurfaceState::displayed_buffer() const noexcept {
+    return buffers.displayed_image();
 }
 
 bool WaylandSurfaceState::request_frame() {
@@ -562,7 +574,15 @@ void WaylandSurfaceState::present(const util::PixmanRegion& damage) {
                 surface, box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1);
         }
     }
-    update_opaque_region();
+    if (!opaque_region_valid_ || opaque_region_w_ != logical_width ||
+        opaque_region_h_ != logical_height ||
+        opaque_region_transparent_ != transparent) {
+        update_opaque_region();
+        opaque_region_w_ = logical_width;
+        opaque_region_h_ = logical_height;
+        opaque_region_transparent_ = transparent;
+        opaque_region_valid_ = true;
+    }
 
     if (!frame_cb) {
         frame_cb = wl_surface_frame(surface);
@@ -908,6 +928,16 @@ pixman_image_t* WaylandSurface::get_back_buffer() {
 
 pixman_image_t* WaylandSurface::get_back_buffer_for_frame(bool full_redraw) {
     return impl_->get_back_buffer(full_redraw);
+}
+
+pixman_image_t* WaylandSurface::get_back_buffer_for_frame(
+    bool full_redraw, const util::PixmanRegion* overwrite_region
+) {
+    return impl_->get_back_buffer(full_redraw, overwrite_region);
+}
+
+pixman_image_t* WaylandSurface::displayed_buffer() const noexcept {
+    return impl_->displayed_buffer();
 }
 
 bool WaylandSurface::is_ready() const noexcept { return impl_->ready; }

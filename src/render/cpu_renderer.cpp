@@ -10,7 +10,27 @@
 #include <limits>
 
 namespace gritty::render {
+
+struct TargetView {
+    uint32_t* data{nullptr};
+    int width{0};
+    int height{0};
+    int stride_px{0};
+    bool valid{false};
+};
+
 namespace {
+
+inline TargetView make_target_view(pixman_image_t* target) noexcept {
+    if (!target || pixman_image_get_format(target) != PIXMAN_a8r8g8b8)
+        return {};
+    auto* data = static_cast<uint32_t*>(pixman_image_get_data(target));
+    const int width = pixman_image_get_width(target);
+    const int height = pixman_image_get_height(target);
+    const int stride_px = pixman_image_get_stride(target) / 4;
+    return TargetView{data, width, height, stride_px,
+        data != nullptr && width > 0 && height > 0 && stride_px > 0};
+}
 
 template <typename T>
 inline T mul255(const T& x, const T& y) noexcept {
@@ -20,25 +40,17 @@ inline T mul255(const T& x, const T& y) noexcept {
 
 // Fills an opaque a8r8g8b8 rectangle directly, bypassing Pixman's rectangle
 // setup for the many one-cell underline/strike spans in dense color runs.
-bool fill_rect_argb(pixman_image_t* target, uint32_t argb,
+bool fill_rect_argb(const TargetView& view, uint32_t argb,
     int x, int y, int width, int height) noexcept {
-    if (!target || (argb >> 24) != 0xff ||
-        pixman_image_get_format(target) != PIXMAN_a8r8g8b8) {
-        return false;
-    }
-    auto* data = static_cast<uint32_t*>(pixman_image_get_data(target));
-    if (!data || width <= 0 || height <= 0) return true;
-    const int target_w = pixman_image_get_width(target);
-    const int target_h = pixman_image_get_height(target);
+    if (!view.valid || (argb >> 24) != 0xff) return false;
+    if (width <= 0 || height <= 0) return true;
     const int x0 = std::max(0, x);
     const int y0 = std::max(0, y);
-    const int x1 = std::min(target_w, x + width);
-    const int y1 = std::min(target_h, y + height);
+    const int x1 = std::min(view.width, x + width);
+    const int y1 = std::min(view.height, y + height);
     if (x1 <= x0 || y1 <= y0) return true;
-    const int stride = pixman_image_get_stride(target) / 4;
-    if (stride <= 0) return false;
     for (int row = y0; row < y1; ++row) {
-        std::fill_n(data + static_cast<size_t>(row) * stride + x0,
+        std::fill_n(view.data + static_cast<size_t>(row) * view.stride_px + x0,
             static_cast<size_t>(x1 - x0), argb);
     }
     return true;
@@ -48,6 +60,101 @@ void* atlas_key_ptr(uint64_t key) noexcept {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(key));
 }
 
+} // namespace
+
+namespace {
+bool blend_a8_opaque_over_view(
+    const TargetView& view,
+    uint32_t fg_argb,
+    const uint8_t* mask_data,
+    int mask_stride,
+    int mask_w,
+    int mask_h,
+    int dst_x,
+    int dst_y,
+    int width,
+    int height,
+    int clip_x0,
+    int clip_y0,
+    int clip_x1,
+    int clip_y1
+) noexcept {
+    if (!view.valid || !mask_data || (fg_argb >> 24) != 0xff) return false;
+    if (width <= 0 || height <= 0) return true;
+    const int64_t x0 = std::max<int64_t>({
+        static_cast<int64_t>(dst_x), 0, clip_x0
+    });
+    const int64_t y0 = std::max<int64_t>({
+        static_cast<int64_t>(dst_y), 0, clip_y0
+    });
+    const int64_t x1 = std::min<int64_t>({
+        static_cast<int64_t>(dst_x) + width, view.width, clip_x1,
+        static_cast<int64_t>(dst_x) + mask_w
+    });
+    const int64_t y1 = std::min<int64_t>({
+        static_cast<int64_t>(dst_y) + height, view.height, clip_y1,
+        static_cast<int64_t>(dst_y) + mask_h
+    });
+    if (x1 <= x0 || y1 <= y0) return true;
+    if (mask_stride <= 0) return false;
+
+    const uint32_t src_r = (fg_argb >> 16) & 0xff;
+    const uint32_t src_g = (fg_argb >> 8) & 0xff;
+    const uint32_t src_b = fg_argb & 0xff;
+    using B32 = xsimd::batch<uint32_t>;
+    constexpr size_t N = B32::size;
+
+    for (int y = static_cast<int>(y0); y < static_cast<int>(y1); ++y) {
+        uint32_t* row = view.data + static_cast<size_t>(y) * view.stride_px;
+        const uint8_t* mask_row = mask_data +
+            static_cast<size_t>(y - dst_y) * mask_stride + (x0 - dst_x);
+        int x = static_cast<int>(x0);
+        if constexpr (N >= 2) {
+            const B32 v_src_r(src_r), v_src_g(src_g), v_src_b(src_b);
+            const B32 v_full(255), v_zero(0);
+            for (; x + static_cast<int>(N) <= static_cast<int>(x1); x += static_cast<int>(N)) {
+                const B32 m = xsimd::load_as<uint32_t>(
+                    mask_row + (x - static_cast<int>(x0)), xsimd::unaligned_mode{});
+                if (xsimd::all(m == v_zero)) continue;
+                if (xsimd::all(m == v_full)) {
+                    B32(fg_argb).store_unaligned(row + x);
+                    continue;
+                }
+                const B32 dst = B32::load_unaligned(row + x);
+                const B32 inv = v_full - m;
+                const B32 dst_a = (dst >> 24) & v_full;
+                const B32 dst_r = (dst >> 16) & v_full;
+                const B32 dst_g = (dst >> 8) & v_full;
+                const B32 dst_b = dst & v_full;
+                const B32 out_a = m + mul255(dst_a, inv);
+                const B32 out_r = mul255(v_src_r, m) + mul255(dst_r, inv);
+                const B32 out_g = mul255(v_src_g, m) + mul255(dst_g, inv);
+                const B32 out_b = mul255(v_src_b, m) + mul255(dst_b, inv);
+                (out_a << 24 | out_r << 16 | out_g << 8 | out_b).store_unaligned(row + x);
+            }
+        }
+        for (; x < static_cast<int>(x1); ++x) {
+            const uint32_t m = mask_row[x - static_cast<int>(x0)];
+            if (m == 0) continue;
+            uint32_t& dst = row[x];
+            if (m == 255) {
+                dst = fg_argb;
+                continue;
+            }
+            const uint32_t inv = 255 - m;
+            const uint32_t dst_a = dst >> 24;
+            const uint32_t dst_r = (dst >> 16) & 255;
+            const uint32_t dst_g = (dst >> 8) & 255;
+            const uint32_t dst_b = dst & 255;
+            const uint32_t out_a = m + mul255(dst_a, inv);
+            const uint32_t out_r = mul255(src_r, m) + mul255(dst_r, inv);
+            const uint32_t out_g = mul255(src_g, m) + mul255(dst_g, inv);
+            const uint32_t out_b = mul255(src_b, m) + mul255(dst_b, inv);
+            dst = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
+        }
+    }
+    return true;
+}
 } // namespace
 
 bool blend_a8_opaque_over(
@@ -68,92 +175,13 @@ bool blend_a8_opaque_over(
         pixman_image_get_format(mask) != PIXMAN_a8) {
         return false;
     }
-    auto* target_data = static_cast<uint32_t*>(pixman_image_get_data(target));
+    const TargetView view = make_target_view(target);
     const auto* mask_data = reinterpret_cast<const uint8_t*>(pixman_image_get_data(mask));
-    if (!target_data || !mask_data || width <= 0 || height <= 0) return true;
-
-    const int target_w = pixman_image_get_width(target);
-    const int target_h = pixman_image_get_height(target);
-    const int mask_w = pixman_image_get_width(mask);
-    const int mask_h = pixman_image_get_height(mask);
-    const int64_t x0 = std::max<int64_t>({
-        static_cast<int64_t>(dst_x), 0, clip_x0
-    });
-    const int64_t y0 = std::max<int64_t>({
-        static_cast<int64_t>(dst_y), 0, clip_y0
-    });
-    const int64_t x1 = std::min<int64_t>({
-        static_cast<int64_t>(dst_x) + width, target_w, clip_x1,
-        static_cast<int64_t>(dst_x) + mask_w
-    });
-    const int64_t y1 = std::min<int64_t>({
-        static_cast<int64_t>(dst_y) + height, target_h, clip_y1,
-        static_cast<int64_t>(dst_y) + mask_h
-    });
-    if (x1 <= x0 || y1 <= y0) return true;
-
-    const int target_stride = pixman_image_get_stride(target) / 4;
-    const int mask_stride = pixman_image_get_stride(mask);
-    if (target_stride <= 0 || mask_stride <= 0) return false;
-
-    const uint32_t src_r = (fg_argb >> 16) & 0xff;
-    const uint32_t src_g = (fg_argb >> 8) & 0xff;
-    const uint32_t src_b = fg_argb & 0xff;
-    using B32 = xsimd::batch<uint32_t>;
-    constexpr size_t N = B32::size;
-
-    for (int y = static_cast<int>(y0); y < static_cast<int>(y1); ++y) {
-        uint32_t* row = target_data + static_cast<size_t>(y) * target_stride;
-        const uint8_t* mask_row = mask_data +
-            static_cast<size_t>(y - dst_y) * mask_stride + (x0 - dst_x);
-        int x = static_cast<int>(x0);
-        if constexpr (N >= 2) {
-            const B32 v_src_r(src_r), v_src_g(src_g), v_src_b(src_b);
-            const B32 v_full(255), v_zero(0);
-            std::array<uint32_t, N> mask_values{};
-            for (; x + static_cast<int>(N) <= static_cast<int>(x1); x += static_cast<int>(N)) {
-                for (size_t k = 0; k < N; ++k)
-                    mask_values[k] = mask_row[x - static_cast<int>(x0) + static_cast<int>(k)];
-                const B32 m = B32::load_unaligned(mask_values.data());
-                if (xsimd::all(m == v_zero)) continue;
-                const B32 dst = B32::load_unaligned(row + x);
-                if (xsimd::all(m == v_full)) {
-                    B32(fg_argb).store_unaligned(row + x);
-                    continue;
-                }
-                const B32 inv = v_full - m;
-                const B32 dst_a = (dst >> 24) & v_full;
-                const B32 dst_r = (dst >> 16) & v_full;
-                const B32 dst_g = (dst >> 8) & v_full;
-                const B32 dst_b = dst & v_full;
-                const B32 out_a = xsimd::min(v_full, m + mul255(dst_a, inv));
-                const B32 out_r = xsimd::min(v_full, mul255(v_src_r, m) + mul255(dst_r, inv));
-                const B32 out_g = xsimd::min(v_full, mul255(v_src_g, m) + mul255(dst_g, inv));
-                const B32 out_b = xsimd::min(v_full, mul255(v_src_b, m) + mul255(dst_b, inv));
-                (out_a << 24 | out_r << 16 | out_g << 8 | out_b).store_unaligned(row + x);
-            }
-        }
-        for (; x < static_cast<int>(x1); ++x) {
-            const uint32_t m = mask_row[x - static_cast<int>(x0)];
-            uint32_t& dst = row[x];
-            if (m == 0) continue;
-            if (m == 255) {
-                dst = fg_argb;
-                continue;
-            }
-            const uint32_t inv = 255 - m;
-            const uint32_t dst_a = dst >> 24;
-            const uint32_t dst_r = (dst >> 16) & 255;
-            const uint32_t dst_g = (dst >> 8) & 255;
-            const uint32_t dst_b = dst & 255;
-            const uint32_t out_a = std::min<uint32_t>(255, m + mul255(dst_a, inv));
-            const uint32_t out_r = std::min<uint32_t>(255, mul255(src_r, m) + mul255(dst_r, inv));
-            const uint32_t out_g = std::min<uint32_t>(255, mul255(src_g, m) + mul255(dst_g, inv));
-            const uint32_t out_b = std::min<uint32_t>(255, mul255(src_b, m) + mul255(dst_b, inv));
-            dst = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
-        }
-    }
-    return true;
+    if (!view.valid || !mask_data || width <= 0 || height <= 0) return true;
+    return blend_a8_opaque_over_view(
+        view, fg_argb, mask_data, pixman_image_get_stride(mask),
+        pixman_image_get_width(mask), pixman_image_get_height(mask),
+        dst_x, dst_y, width, height, clip_x0, clip_y0, clip_x1, clip_y1);
 }
 
 namespace {
@@ -188,6 +216,25 @@ void composite_cached_glyph(pixman_image_t* target, pixman_image_t* solid,
            top + glyph.height <= cell_h;
 }
 
+bool blend_glyph_direct(
+    const TargetView& view,
+    uint32_t fg_argb,
+    const CachedGlyph& glyph,
+    int x,
+    int y,
+    int clip_x,
+    int clip_y,
+    int clip_w,
+    int clip_h
+) noexcept {
+    if (clip_w <= 0 || clip_h <= 0 || glyph.is_color || glyph.is_subpixel || !glyph.mask_bits)
+        return false;
+    return blend_a8_opaque_over_view(
+        view, fg_argb, glyph.mask_bits, glyph.mask_stride,
+        glyph.width, glyph.height, x, y, glyph.width, glyph.height,
+        clip_x, clip_y, clip_x + clip_w, clip_y + clip_h);
+}
+
 void composite_clipped_glyph(
     pixman_image_t* target,
     pixman_image_t* solid,
@@ -200,16 +247,6 @@ void composite_clipped_glyph(
     int clip_h
 ) noexcept {
     if (clip_w <= 0 || clip_h <= 0) return;
-    if (!glyph.is_color && !glyph.is_subpixel && solid) {
-        const auto* solid_data = static_cast<const uint32_t*>(
-            pixman_image_get_data(solid));
-        if (solid_data && ((solid_data[0] >> 24) == 0xff) &&
-            blend_a8_opaque_over(target, solid_data[0], glyph.mask.get(),
-                x, y, glyph.width, glyph.height,
-                clip_x, clip_y, clip_x + clip_w, clip_y + clip_h)) {
-            return;
-        }
-    }
     if (x >= clip_x && x + glyph.width <= clip_x + clip_w &&
         y >= clip_y && y + glyph.height <= clip_y + clip_h) {
         composite_cached_glyph(target, solid, glyph, x, y);
@@ -310,7 +347,8 @@ void CpuRenderer::render(
     core::TerminalEngine& engine,
     pixman_image_t* target,
     util::PixmanRegion* damage_out,
-    bool full_redraw
+    bool full_redraw,
+    pixman_image_t* scroll_source
 ) {
     if (!target || engine.synchronized_updates()) return;
     if (damage_out) damage_out->clear();
@@ -326,13 +364,14 @@ void CpuRenderer::render(
     int cell_h = metrics.cell_height;
     const int target_w = pixman_image_get_width(target);
     const int target_h = pixman_image_get_height(target);
+    const TargetView view = make_target_view(target);
 
     // Move already-rendered rows before drawing this frame's damage. A pending
     // shift only describes whole-width row motion, so every moved pixel keeps
     // its exact position relative to the new grid; rows cleared by the scroll
     // already carry full damage and are repainted below.
     if (full_redraw) grid.clear_pending_scroll();
-    else apply_pending_scrolls(engine, grid, target, cell_w, cell_h, damage_out);
+    else apply_pending_scrolls(engine, grid, target, cell_w, cell_h, damage_out, scroll_source);
 
     // Restore the cells underneath both the old and new cursor, even if
     // terminal content did not change (cursor motion/visibility-only updates).
@@ -460,7 +499,7 @@ void CpuRenderer::render(
             damage_out->union_rect(start_col * cell_w, y * cell_h,
                 (end_col - start_col + 1) * cell_w, cell_h);
         }
-        draw_row_backgrounds(grid, y, start_col, end_col, cell_w, cell_h, engine, target);
+        draw_row_backgrounds(grid, y, start_col, end_col, cell_w, cell_h, engine, target, view);
     }
 
     if (has_images)
@@ -501,7 +540,7 @@ void CpuRenderer::render(
                 } else if (fg != glyph_batch_color_) {
                     // Flush before the next glyph lookup so the queued short
                     // run can be blended without holding extra mask refs.
-                    flush_glyph_batch(target);
+                    flush_glyph_batch(target, view);
                     glyph_batch_color_ = fg;
                     glyph_batch_x0_ = glyph_batch_y0_ = std::numeric_limits<int>::max();
                     glyph_batch_x1_ = glyph_batch_y1_ = std::numeric_limits<int>::min();
@@ -519,7 +558,7 @@ void CpuRenderer::render(
                     const bool atlas_reset = glyph_atlas_ && atlas_entries_ >= 8192 &&
                         (glyph->atlas_generation != atlas_generation_ || !glyph->atlas_handle);
                     if (atlas_reset) {
-                        flush_glyph_batch(target);
+                        flush_glyph_batch(target, view);
                         glyph_batch_color_ = fg;
                         glyph_batch_x0_ = glyph_batch_y0_ = std::numeric_limits<int>::max();
                         glyph_batch_x1_ = glyph_batch_y1_ = std::numeric_limits<int>::min();
@@ -563,16 +602,18 @@ void CpuRenderer::render(
                         // flushing the queued short run through the direct A8
                         // path instead of using stale glyph handles.
                         glyph_batch_handles_ready_ = false;
-                        flush_glyph_batch(target);
+                        flush_glyph_batch(target, view);
                         glyph_batch_color_ = fg;
                         glyph_batch_x0_ = glyph_batch_y0_ = std::numeric_limits<int>::max();
                         glyph_batch_x1_ = glyph_batch_y1_ = std::numeric_limits<int>::min();
-                        pixman_image_t* solid = get_solid_fill(fg);
-                        if (!((fg >> 24) == 0xff &&
-                              blend_a8_opaque_over(target, fg, glyph->mask.get(),
+                        pixman_image_t* solid = nullptr;
+                        if (!((fg >> 24) == 0xff && glyph->mask_bits &&
+                              blend_a8_opaque_over_view(view, fg, glyph->mask_bits,
+                                  glyph->mask_stride, glyph->width, glyph->height,
                                   gx, gy, glyph->width, glyph->height,
-                                  0, 0, target_w, target_h)) && solid) {
-                            pixman_image_composite32(PIXMAN_OP_OVER, solid,
+                                  0, 0, target_w, target_h)) &&
+                            (solid = get_solid_fill(fg))) {
+                            if (solid) pixman_image_composite32(PIXMAN_OP_OVER, solid,
                                 glyph->mask.get(), target,
                                 0, 0, 0, 0, gx, gy, glyph->width, glyph->height);
                         }
@@ -580,7 +621,8 @@ void CpuRenderer::render(
                     }
                     glyph_batch_.push_back(BatchGlyph{
                         gx, gy, glyph->width, glyph->height, y, handle,
-                        glyph->mask.get(), glyph->atlas_key, false});
+                        glyph->mask.get(), glyph->mask_bits, glyph->mask_stride,
+                        glyph->atlas_key, false});
                     glyph_batch_x0_ = std::min(glyph_batch_x0_, gx);
                     glyph_batch_y0_ = std::min(glyph_batch_y0_, gy);
                     glyph_batch_x1_ = std::max(glyph_batch_x1_, gx + glyph->width);
@@ -589,8 +631,8 @@ void CpuRenderer::render(
                 }
             }
 
-            flush_glyph_batch(target);
-            render_cell_foreground(cell, extra, x, y, cell_w, cell_h, metrics, engine, target);
+            flush_glyph_batch(target, view);
+            render_cell_foreground(cell, extra, x, y, cell_w, cell_h, metrics, engine, target, view);
         }
         row.reset_damage();
     }
@@ -598,7 +640,7 @@ void CpuRenderer::render(
     // Do not flush at every row boundary: same-colour grayscale glyphs from
     // all dirty rows can share one composite_glyphs call. Colour changes and
     // non-batchable cells already flushed above.
-    flush_glyph_batch(target);
+    flush_glyph_batch(target, view);
 
     if (has_images)
         draw_images(engine, target, cell_w, cell_h, false, -1, damage_out, placeholder_clip.get());
@@ -606,7 +648,7 @@ void CpuRenderer::render(
         draw_placeholders(engine, target, false, placeholder_clip.get(), cell_w, cell_h, metrics, damage_out);
 
     if (has_preedit) {
-        render_preedit(engine, cell_w, cell_h, metrics, target, damage_out);
+        render_preedit(engine, cell_w, cell_h, metrics, target, damage_out, view);
     } else {
         previous_preedit_row_ = -1;
         previous_preedit_end_col_ = -1;
@@ -615,7 +657,7 @@ void CpuRenderer::render(
     previous_cursor_col_ = draw_cursor ? engine.cursor_col() : -1;
     previous_cursor_row_ = draw_cursor ? engine.cursor_row() : -1;
     if (draw_cursor) {
-        render_cursor(engine, cell_w, cell_h, target);
+        render_cursor(engine, cell_w, cell_h, target, view);
         if (damage_out) {
             int cursor_col = engine.cursor_col();
             const int cursor_row = engine.cursor_row();
@@ -630,11 +672,33 @@ void CpuRenderer::render(
     }
 
     if (!status_banner_text_.empty()) {
-        render_status_banner(engine, cell_w, cell_h, metrics, target, damage_out);
+        render_status_banner(engine, cell_w, cell_h, metrics, target, damage_out, view);
     } else {
         previous_banner_row_ = -1;
         previous_banner_end_col_ = -1;
     }
+}
+
+bool CpuRenderer::can_direct_scroll(
+    const core::TerminalEngine& engine,
+    const core::ScrollOp& op,
+    pixman_image_t* scroll_source,
+    int target_w,
+    int target_h
+) const noexcept {
+    if (!scroll_source || !op.valid() || target_w <= 0 || target_h <= 0) return false;
+    if (!preedit_text_.empty() || previous_preedit_row_ >= 0 ||
+        !status_banner_text_.empty() || previous_banner_row_ >= 0) return false;
+    if (!engine.images().empty() || !engine.kitty_graphics().virtual_placements().empty())
+        return false;
+    const auto& grid = engine.grid();
+    if (op.top < 0 || op.bottom >= grid.rows() || grid.cols() <= 0) return false;
+    const int shift = std::abs(op.rows);
+    if (shift <= 0 || shift >= op.region_rows()) return false;
+    if (pixman_image_get_format(scroll_source) != PIXMAN_a8r8g8b8 ||
+        !pixman_image_get_data(scroll_source)) return false;
+    return pixman_image_get_width(scroll_source) == target_w &&
+           pixman_image_get_height(scroll_source) == target_h;
 }
 
 void CpuRenderer::apply_pending_scrolls(
@@ -643,7 +707,8 @@ void CpuRenderer::apply_pending_scrolls(
     pixman_image_t* target,
     int cell_w,
     int cell_h,
-    util::PixmanRegion* damage_out
+    util::PixmanRegion* damage_out,
+    pixman_image_t* scroll_source
 ) {
     grid.take_pending_scrolls(scroll_scratch_);
     if (scroll_scratch_.empty()) return;
@@ -695,6 +760,7 @@ void CpuRenderer::apply_pending_scrolls(
     const int bpp = std::max(1, static_cast<int>(PIXMAN_FORMAT_BPP(pixman_image_get_format(target)) / 8));
     const size_t row_bytes = static_cast<size_t>(grid.cols() * cell_w) * static_cast<size_t>(bpp);
     if (scroll_mode_ == ScrollMode::Repaint || !base || stride <= 0 ||
+        pixman_image_get_format(target) != PIXMAN_a8r8g8b8 ||
         grid.cols() * cell_w > target_width || row_bytes > static_cast<size_t>(stride)) {
         repaint_all();
         return;
@@ -746,6 +812,57 @@ void CpuRenderer::apply_pending_scrolls(
 
     for (const auto& move : moves) {
         const core::ScrollOp& op = *move.op;
+        if (scroll_source != nullptr && moves.size() == 1) {
+            const bool direct = scroll_source != target &&
+                pixman_image_get_format(scroll_source) == PIXMAN_a8r8g8b8 &&
+                pixman_image_get_data(scroll_source) != nullptr &&
+                pixman_image_get_width(scroll_source) == target_width &&
+                pixman_image_get_height(scroll_source) == target_height &&
+                pixman_image_get_stride(scroll_source) == stride &&
+                row_bytes <= static_cast<size_t>(stride);
+            if (!direct) {
+                // The caller may already have skipped baseline repair for this
+                // scroll region; repaint the whole region instead of moving
+                // pixels from an uninitialised target buffer.
+                repaint_all();
+                return;
+            }
+            if (previous_cursor_row_ >= 0 && previous_cursor_row_ >= op.top &&
+                previous_cursor_row_ <= op.bottom) {
+                const int shifted = previous_cursor_row_ - op.rows;
+                if (shifted >= op.top && shifted <= op.bottom) {
+                    grid.row(shifted).mark_all_dirty(grid.cols());
+                    previous_cursor_row_ = shifted;
+                } else {
+                    previous_cursor_row_ = -1;
+                }
+            }
+            const auto* source = reinterpret_cast<const uint8_t*>(pixman_image_get_data(scroll_source));
+            const int first_dst = op.rows > 0 ? op.top : op.top + move.shift;
+            const bool contiguous_rows = row_bytes == static_cast<size_t>(stride);
+            for (int y = first_dst; y < first_dst + move.moved_rows; ++y) {
+                const auto& row = grid.row(y);
+                if (row.dirty && row.damage_start == 0 && row.damage_end >= grid.cols() - 1)
+                    continue;
+                const int src_y = y + op.rows;
+                const size_t dst_offset = static_cast<size_t>(y * cell_h) * stride;
+                const size_t src_offset = static_cast<size_t>(src_y * cell_h) * stride;
+                if (contiguous_rows) {
+                    std::memcpy(base + dst_offset, source + src_offset,
+                        static_cast<size_t>(cell_h) * row_bytes);
+                } else {
+                    for (int py = 0; py < cell_h; ++py) {
+                        std::memcpy(base + dst_offset + static_cast<size_t>(py) * stride,
+                            source + src_offset + static_cast<size_t>(py) * stride,
+                            row_bytes);
+                    }
+                }
+            }
+            if (damage_out) damage_out->union_rect(0, op.top * cell_h, target_width, move.region_h);
+            ++stats_.scroll_moves;
+            stats_.scrolled_rows += move.shift;
+            continue;
+        }
         if (row_bytes == static_cast<size_t>(stride)) {
             const size_t bytes = static_cast<size_t>(move.moved_px) * static_cast<size_t>(stride);
             if (op.rows > 0) {
@@ -812,19 +929,19 @@ void CpuRenderer::draw_row_backgrounds(
     int cell_w,
     int cell_h,
     const core::TerminalEngine& engine,
-    pixman_image_t* target
+    pixman_image_t* target,
+    const TargetView& view
 ) {
     const auto& cells = grid.row(row).cells;
     int run_px = 0, run_width = 0;
     uint32_t run_color = 0;
     bool run_open = false;
 
-    uint32_t* dst_data = static_cast<uint32_t*>(pixman_image_get_data(target));
-    const int dst_stride = pixman_image_get_stride(target) / 4;
-    const int dst_w = pixman_image_get_width(target);
-    const int dst_h = pixman_image_get_height(target);
-    const bool direct_fill = dst_data != nullptr &&
-        pixman_image_get_format(target) == PIXMAN_a8r8g8b8;
+    uint32_t* dst_data = view.data;
+    const int dst_stride = view.stride_px;
+    const int dst_w = view.width;
+    const int dst_h = view.height;
+    const bool direct_fill = view.valid;
 
     auto flush = [&] {
         if (!run_open) return;
@@ -975,14 +1092,16 @@ void CpuRenderer::retain_batch_masks() {
     }
 }
 
-void CpuRenderer::flush_glyph_batch(pixman_image_t* target) {
+void CpuRenderer::flush_glyph_batch(pixman_image_t* target, const TargetView& view) {
     if (glyph_batch_.empty()) return;
     // Short runs (interleaved with box glyphs or decorations) are cheaper as
     // plain per-glyph composites; the atlas only pays off for longer runs.
-    pixman_image_t* batch_solid = get_solid_fill(glyph_batch_color_);
-    if (glyph_batch_.size() >= kMinGlyphBatch && glyph_batch_handles_ready_ &&
-        glyph_atlas_ && batch_solid &&
-        glyph_batch_x1_ > glyph_batch_x0_ && glyph_batch_y1_ > glyph_batch_y0_) {
+    pixman_image_t* batch_solid = nullptr;
+    const bool use_atlas = glyph_batch_.size() >= kMinGlyphBatch &&
+        glyph_batch_handles_ready_ && glyph_atlas_ &&
+        glyph_batch_x1_ > glyph_batch_x0_ && glyph_batch_y1_ > glyph_batch_y0_;
+    if (use_atlas) batch_solid = get_solid_fill(glyph_batch_color_);
+    if (use_atlas && batch_solid) {
         // Glyphs arrive in screen-row order. Keep cross-row batching, but cap
         // each composite's vertical span: Pixman's cost includes the bounding
         // rectangle, and a full-height batch is slower than small bands.
@@ -1013,16 +1132,17 @@ void CpuRenderer::flush_glyph_batch(pixman_image_t* target) {
             begin = end;
         }
     } else {
-        const int target_w = pixman_image_get_width(target);
-        const int target_h = pixman_image_get_height(target);
         const bool direct = (glyph_batch_color_ >> 24) == 0xff;
         for (const auto& glyph : glyph_batch_) {
             if (!glyph.mask) continue;
-            if (direct && blend_a8_opaque_over(target, glyph_batch_color_, glyph.mask,
+            if (direct && glyph.mask_bits && view.valid &&
+                blend_a8_opaque_over_view(view, glyph_batch_color_,
+                    glyph.mask_bits, glyph.mask_stride, glyph.width, glyph.height,
                     glyph.x, glyph.y, glyph.width, glyph.height,
-                    0, 0, target_w, target_h)) {
+                    0, 0, view.width, view.height)) {
                 continue;
             }
+            if (!batch_solid) batch_solid = get_solid_fill(glyph_batch_color_);
             if (batch_solid) {
                 pixman_image_composite32(PIXMAN_OP_OVER, batch_solid, glyph.mask, target,
                     0, 0, 0, 0, glyph.x, glyph.y, glyph.width, glyph.height);
@@ -1553,7 +1673,8 @@ void CpuRenderer::render_cell(
     int cell_h,
     const FontMetrics& metrics,
     const core::TerminalEngine& engine,
-    pixman_image_t* target
+    pixman_image_t* target,
+    const TargetView& view
 ) {
     if (cell.attrs.width == 0) return;
     pixman_color_t bg_pcol = to_pixman_color(effective_background(cell, engine));
@@ -1564,7 +1685,7 @@ void CpuRenderer::render_cell(
     };
     pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &bg_pcol, 1, &bg_rect);
     if (!cell.attrs.invisible)
-        render_cell_foreground(cell, extra, col, row, cell_w, cell_h, metrics, engine, target);
+        render_cell_foreground(cell, extra, col, row, cell_w, cell_h, metrics, engine, target, view);
 }
 
 void CpuRenderer::render_cell_foreground(
@@ -1576,7 +1697,8 @@ void CpuRenderer::render_cell_foreground(
     int cell_h,
     const FontMetrics& metrics,
     const core::TerminalEngine& engine,
-    pixman_image_t* target
+    pixman_image_t* target,
+    const TargetView& view
 ) {
     if (cell.attrs.width == 0 || cell.attrs.invisible) return;
     // Unicode image placeholder: the image tile is drawn by the placeholder
@@ -1598,8 +1720,6 @@ void CpuRenderer::render_cell_foreground(
     }
 
     if (!rendered_box && cp != ' ' && cp != 0) {
-        pixman_image_t* glyph_solid = get_solid_fill(fg_argb);
-
         // A cell with combining marks is one grapheme cluster: shape it so the
         // marks land on their HarfBuzz anchors instead of being dropped.
         if (extra.combining_idx != 0) {
@@ -1630,9 +1750,13 @@ void CpuRenderer::render_cell_foreground(
                     const CachedGlyph* glyph = font_engine_.glyph_for_index(
                         shaped->face_idx, part.glyph_index, cell.attrs.bold, cell.attrs.italic);
                     if (glyph && glyph->mask.valid() && glyph->width > 0 && glyph->height > 0) {
-                        composite_cached_glyph(target, glyph_solid, *glyph,
-                            px + pen_x + part.x_offset + glyph->bearing_x,
-                            py + metrics.ascent - pen_y - part.y_offset - glyph->bearing_y);
+                        const int gx = px + pen_x + part.x_offset + glyph->bearing_x;
+                        const int gy = py + metrics.ascent - pen_y - part.y_offset - glyph->bearing_y;
+                        if (!blend_glyph_direct(view, fg_argb, *glyph, gx, gy,
+                                px, py, span_w, cell_h)) {
+                            pixman_image_t* solid = get_solid_fill(fg_argb);
+                            if (solid) composite_cached_glyph(target, solid, *glyph, gx, gy);
+                        }
                     }
                     pen_x += part.x_advance;
                     pen_y += part.y_advance;
@@ -1646,9 +1770,14 @@ void CpuRenderer::render_cell_foreground(
         if (cp != 0) {
             const CachedGlyph* glyph = font_engine_.get_glyph(cp, cell.attrs.bold, cell.attrs.italic);
             if (glyph && glyph->mask.valid() && glyph->width > 0 && glyph->height > 0) {
-                composite_clipped_glyph(target, glyph_solid, *glyph,
-                    px + glyph->bearing_x, py + metrics.ascent - glyph->bearing_y,
-                    px, py, span_w, cell_h);
+                const int gx = px + glyph->bearing_x;
+                const int gy = py + metrics.ascent - glyph->bearing_y;
+                if (!blend_glyph_direct(view, fg_argb, *glyph, gx, gy,
+                        px, py, span_w, cell_h)) {
+                    pixman_image_t* solid = get_solid_fill(fg_argb);
+                    if (solid) composite_clipped_glyph(target, solid, *glyph,
+                        gx, gy, px, py, span_w, cell_h);
+                }
             }
         }
     }
@@ -1657,7 +1786,7 @@ void CpuRenderer::render_cell_foreground(
     if (cell.attrs.underline_style != 0) {
         uint32_t ul_argb = extra.underline_color.is_default() ? fg_argb : resolve_color(extra.underline_color, engine, false);
         const auto fill_ul = [&](const pixman_rectangle16_t& rect) {
-            if (!fill_rect_argb(target, ul_argb, rect.x, rect.y,
+            if (!fill_rect_argb(view, ul_argb, rect.x, rect.y,
                     rect.width, rect.height)) {
                 const pixman_color_t pcol = to_pixman_color(ul_argb);
                 pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &pcol, 1, &rect);
@@ -1739,7 +1868,7 @@ void CpuRenderer::render_cell_foreground(
             static_cast<int16_t>(px), static_cast<int16_t>(link_y),
             static_cast<uint16_t>(span_w), static_cast<uint16_t>(link_h)
         };
-        if (!fill_rect_argb(target, fg_argb, link.x, link.y, link.width, link.height)) {
+        if (!fill_rect_argb(view, fg_argb, link.x, link.y, link.width, link.height)) {
             const pixman_color_t pcol = to_pixman_color(fg_argb);
             pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &pcol, 1, &link);
         }
@@ -1750,7 +1879,7 @@ void CpuRenderer::render_cell_foreground(
         int strike_y = py + cell_h / 2;
         int strike_h = std::max(1, metrics.underline_thickness);
         pixman_rectangle16_t r = {static_cast<int16_t>(px), static_cast<int16_t>(strike_y), static_cast<uint16_t>(span_w), static_cast<uint16_t>(strike_h)};
-        if (!fill_rect_argb(target, fg_argb, r.x, r.y, r.width, r.height)) {
+        if (!fill_rect_argb(view, fg_argb, r.x, r.y, r.width, r.height)) {
             const pixman_color_t pcol = to_pixman_color(fg_argb);
             pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &pcol, 1, &r);
         }
@@ -1769,7 +1898,8 @@ void CpuRenderer::render_preedit(
     int cell_h,
     const FontMetrics& metrics,
     pixman_image_t* target,
-    util::PixmanRegion* damage_out
+    util::PixmanRegion* damage_out,
+    const TargetView& view
 ) {
     const int cols = engine.grid().cols();
     const int rows = engine.grid().rows();
@@ -1822,10 +1952,15 @@ void CpuRenderer::render_preedit(
         }
         const CachedGlyph* glyph = font_engine_.get_glyph(g.cp, false, false);
         if (glyph && glyph->mask.valid() && glyph->width > 0 && glyph->height > 0) {
-            pixman_image_t* solid = get_solid_fill(g.selected ? bg_argb : fg_argb);
-            composite_clipped_glyph(target, solid, *glyph,
-                gx0 + glyph->bearing_x, bar_y + metrics.ascent - glyph->bearing_y,
-                bar_x, bar_y, bar_w, bar_h);
+            const uint32_t glyph_argb = g.selected ? bg_argb : fg_argb;
+            const int gx = gx0 + glyph->bearing_x;
+            const int gy = bar_y + metrics.ascent - glyph->bearing_y;
+            if (!blend_glyph_direct(view, glyph_argb, *glyph, gx, gy,
+                    bar_x, bar_y, bar_w, bar_h)) {
+                pixman_image_t* solid = get_solid_fill(glyph_argb);
+                if (solid) composite_clipped_glyph(target, solid, *glyph,
+                    gx, gy, bar_x, bar_y, bar_w, bar_h);
+            }
         }
     }
 
@@ -1865,7 +2000,8 @@ void CpuRenderer::render_status_banner(
     int cell_h,
     const FontMetrics& metrics,
     pixman_image_t* target,
-    util::PixmanRegion* damage_out
+    util::PixmanRegion* damage_out,
+    const TargetView& view
 ) {
     const int cols = engine.grid().cols();
     const int rows = engine.grid().rows();
@@ -1918,15 +2054,19 @@ void CpuRenderer::render_status_banner(
         pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &fg_pcol, 4, borders);
     }
 
-    pixman_image_t* solid = get_solid_fill(fg_argb);
     for (const auto& g : glyphs) {
         if (g.cp == ' ') continue;
         const CachedGlyph* glyph = font_engine_.get_glyph(g.cp, false, false);
         if (glyph && glyph->mask.valid() && glyph->width > 0 && glyph->height > 0) {
             const int gx0 = (start_col + g.col_offset) * cell_w;
-            composite_clipped_glyph(target, solid, *glyph,
-                gx0 + glyph->bearing_x, bar_y + metrics.ascent - glyph->bearing_y,
-                bar_x, bar_y, bar_w, bar_h);
+            const int gx = gx0 + glyph->bearing_x;
+            const int gy = bar_y + metrics.ascent - glyph->bearing_y;
+            if (!blend_glyph_direct(view, fg_argb, *glyph, gx, gy,
+                    bar_x, bar_y, bar_w, bar_h)) {
+                pixman_image_t* solid = get_solid_fill(fg_argb);
+                if (solid) composite_clipped_glyph(target, solid, *glyph,
+                    gx, gy, bar_x, bar_y, bar_w, bar_h);
+            }
         }
     }
 
@@ -1940,7 +2080,8 @@ void CpuRenderer::render_cursor(
     const core::TerminalEngine& engine,
     int cell_w,
     int cell_h,
-    pixman_image_t* target
+    pixman_image_t* target,
+    const TargetView& view
 ) {
     int cx = engine.cursor_col() * cell_w;
     int cy = engine.cursor_row() * cell_h;
@@ -1962,7 +2103,7 @@ void CpuRenderer::render_cursor(
             cell.attrs.inverse = engine.reverse_video();
             const core::CellExtra extra = engine.grid().get_cell_extra(cell.extra_idx);
             render_cell(cell, extra, col, engine.cursor_row(), cell_w, cell_h,
-                font_engine_.metrics(), engine, target);
+                font_engine_.metrics(), engine, target, view);
             break;
         }
         case core::CursorShape::Beam: {

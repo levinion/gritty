@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <functional>
@@ -90,7 +91,9 @@ private:
     void print_codepoint(char32_t cp);
     void handle_dcs();
     void handle_query(uint8_t final_char);
-    int get_param(int idx, int fallback) const noexcept;
+    int get_param(int idx, int fallback) const noexcept {
+        return idx < param_count_ && params_[idx].value > 0 ? params_[idx].value : fallback;
+    }
     int dec_mode_status(int mode) const noexcept;
     void handle_csi(uint8_t final_char);
     void handle_sgr();
@@ -104,7 +107,13 @@ private:
     void apply_dec_mode(int code, bool set);
 
     void parse_csi_param_byte(uint8_t byte);
-    void ensure_csi_param(int idx) noexcept;
+    void ensure_csi_param(int idx) noexcept {
+        for (int i = initialized_params_; i <= idx; ++i) {
+            params_[i].value = -1;
+            params_[i].subparam_count = 0;
+        }
+        initialized_params_ = std::max(initialized_params_, idx + 1);
+    }
     void send_response(std::string_view resp);
 
     // Shared by the state machine and the inline CSI fast path in feed().
@@ -139,6 +148,7 @@ private:
         if (byte == ':') {
             ensure_csi_param(current_param_idx_);
             if (++current_subparam_idx_ >= 8) return false;
+            params_[current_param_idx_].subparams[current_subparam_idx_] = -1;
             params_[current_param_idx_].subparam_count = current_subparam_idx_ + 1;
             param_count_ = current_param_idx_ + 1;
             return true;

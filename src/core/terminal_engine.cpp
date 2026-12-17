@@ -390,7 +390,7 @@ void TerminalEngine::print_ascii_char(uint8_t ch) {
             .underline_color = current_underline_color_,
             .hyperlink_id = current_hyperlink_id_,
         });
-    if (target != c) {
+    if (!cell_equals(target, c)) {
         target = c;
         r.mark_dirty(col);
         r.note_written(col);
@@ -460,6 +460,16 @@ void TerminalEngine::print_ascii_run(std::string_view ascii) {
         base.attrs.width = 1;
         base.extra_idx = extra_idx;
         auto* cells = row.cells.data();
+        if (start >= row.clean_from) {
+            for (size_t i = 0; i < chunk; ++i) {
+                Cell cell = base;
+                cell.codepoint = static_cast<unsigned char>(ascii[offset + i]);
+                cells[start + i] = cell;
+            }
+            const int end = start + static_cast<int>(chunk) - 1;
+            row.mark_dirty_range(start, end);
+            row.note_written(end);
+        } else {
         int dirty_min = cols_, dirty_max = -1;
         size_t i = 0;
         using B32 = xsimd::batch<uint32_t>;
@@ -539,7 +549,7 @@ void TerminalEngine::print_ascii_run(std::string_view ascii) {
         for (; i < chunk; ++i) {
             base.codepoint = static_cast<unsigned char>(ascii[offset + i]);
             const int col = start + static_cast<int>(i);
-            if (cells[col] == base) continue;
+            if (cell_equals(cells[col], base)) continue;
             cells[col] = base;
             dirty_min = std::min(dirty_min, col);
             dirty_max = std::max(dirty_max, col);
@@ -547,6 +557,7 @@ void TerminalEngine::print_ascii_run(std::string_view ascii) {
         if (dirty_max >= dirty_min) {
             row.mark_dirty_range(dirty_min, dirty_max);
             row.note_written(dirty_max);
+        }
         }
         offset += chunk;
         last_printed_ = static_cast<char32_t>(static_cast<unsigned char>(ascii[offset - 1]));
@@ -646,12 +657,12 @@ void TerminalEngine::print_wide_run(std::span<const char32_t> cps) {
             for (; written < pair_count; ++written, ++i) {
                 const int col = cursor_.col + static_cast<int>(written) * 2;
                 leader.codepoint = cps[i];
-                if (cells[col] != leader) {
+                if (!cell_equals(cells[col], leader)) {
                     cells[col] = leader;
                     dirty_min = std::min(dirty_min, col);
                     dirty_max = std::max(dirty_max, col);
                 }
-                if (cells[col + 1] != cont) {
+                if (!cell_equals(cells[col + 1], cont)) {
                     cells[col + 1] = cont;
                     dirty_min = std::min(dirty_min, col + 1);
                     dirty_max = std::max(dirty_max, col + 1);
@@ -686,7 +697,7 @@ void TerminalEngine::print_wide_run(std::span<const char32_t> cps) {
             leader.bg = current_bg_;
             leader.attrs = attrs;
             leader.extra_idx = extra_idx;
-            if (cells[col] != leader) {
+            if (!cell_equals(cells[col], leader)) {
                 cells[col] = leader;
                 row.mark_dirty(col);
             }

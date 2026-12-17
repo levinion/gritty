@@ -97,6 +97,18 @@ public:
         (void)full_redraw;
         return get_back_buffer();
     }
+    // `overwrite_region` is a full-buffer region that this frame will fully
+    // replace, allowing SHM baseline repair to skip copying those pixels.
+    virtual pixman_image_t* get_back_buffer_for_frame(
+        bool full_redraw, const util::PixmanRegion* overwrite_region) {
+        (void)overwrite_region;
+        return get_back_buffer_for_frame(full_redraw);
+    }
+    // Previously presented read-only frame, retained for one-pass SHM row
+    // scrolling when the backend supports it.
+    [[nodiscard]] virtual pixman_image_t* displayed_buffer() const noexcept {
+        return nullptr;
+    }
     [[nodiscard]] virtual bool is_ready() const noexcept { return true; }
     virtual void present(const util::PixmanRegion& damage) = 0;
     virtual void set_title(const std::string& title) { (void)title; }

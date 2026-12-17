@@ -667,6 +667,11 @@ const CachedGlyph* FontEngine::rasterize_glyph(uint16_t face_idx, uint32_t glyph
         cached.bearing_y = metrics_.ascent - top_y;
     }
 
+    if (cached.mask.valid()) {
+        cached.mask_bits = reinterpret_cast<const uint8_t*>(cached.mask.data());
+        cached.mask_stride = cached.mask.stride();
+    }
+
     GlyphKey key{
         .glyph_index = glyph_index,
         .face_idx = face_idx,

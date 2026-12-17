@@ -27,12 +27,19 @@ brew install --cask gritty
 
 ### Arch Linux (AUR)
 
-AUR metadata for the latest release and the development branch lives in [packaging/aur](packaging/aur):
+Both AUR packages can be installed with any AUR helper — `gritty-bin` tracks the latest tagged release and `gritty-git` the development branch (install one or the other):
 
 ```sh
-cd packaging/aur/gritty-bin   # or packaging/aur/gritty-git
-makepkg -si
+paru -S gritty-bin    # latest tagged release
+paru -S gritty-git    # development branch
 ```
+
+```sh
+yay -S gritty-bin
+yay -S gritty-git
+```
+
+The AUR metadata for both packages lives in [packaging/aur](packaging/aur) and is published by CI on every release.
 
 ### From source (Linux/Wayland)
 
@@ -243,11 +250,32 @@ Median over 20 runs (`n=12`/`10` for Alacritty's slowest region cases). Reproduc
 python3 benchmark/run.py --targets gritty,alacritty
 ```
 
-On Linux/Wayland, run the same suite against [`foot`](https://codeberg.org/dnkl/foot):
+On Linux/Wayland, the same suite against [`foot`](https://codeberg.org/dnkl/foot) under an isolated Weston 15.0.1 `headless` output (`pixman`, 1920×1080; Arch Linux x86_64, Ryzen 9 9950X, 60 GiB RAM; Gritty `2026.12.3.4` vs foot `1.28.0`):
+
+| Workload | Gritty (ms) | foot (ms) | Ratio |
+|---|---:|---:|---:|
+| `cursor_motion` | 49.0 | **36.0** | 1.36x |
+| `dense_cells` | 63.0 | **46.0** | 1.37x |
+| `light_cells` | **20.0** | 34.0 | 0.59x |
+| `medium_cells` | **43.0** | 64.0 | 0.67x |
+| `scrolling` | 252.0 | **161.0** | 1.57x |
+| `scrolling_bottom_region` | 257.0 | **163.0** | 1.58x |
+| `scrolling_bottom_small_region` | **255.0** | 281.5 | 0.91x |
+| `scrolling_fullscreen` | **24.0** | 33.0 | 0.73x |
+| `scrolling_top_region` | **256.0** | 417.0 | 0.61x |
+| `scrolling_top_small_region` | **254.0** | 290.0 | 0.88x |
+| `sync_medium_cells` | **54.0** | 78.5 | 0.69x |
+| `unicode` | **51.0** | 98.0 | 0.52x |
+
+Both terminals run at `160×48` cells with `monospace` at 11.25 pt / 96 DPI: Gritty uses its Linux defaults (empty config), while foot is launched with `-f monospace:size=11.25 -o dpi-aware=no -W 160x48` (characters). PTY output post-processing is disabled (`stty -opost`) so the 8M-newline scrolling workloads measure terminal work rather than Linux `n_tty` ONLCR expansion. Values are medians over 60 samples per terminal and workload (three independent Weston sessions × 20 samples, alternating Gritty → foot, foot → Gritty, Gritty → foot; `vtebench` warmup 2, min-bytes 16 MiB, max-samples 20, max-secs 60, with the upstream 12-workload corpus). Ratio = Gritty / foot (< 1.00x means Gritty is faster). The headless/pixman results are not directly comparable to the macOS table above.
+
+Reproduce with:
 
 ```sh
-python3 benchmark/run.py --targets gritty,foot
+python3 benchmark/run.py --targets gritty,foot --target-args="foot=-f monospace:size=11.25 -o dpi-aware=no" --no-opost
 ```
+
+`--no-opost` runs `stty -opost` in the child shell, `--target-args` passes target-specific flags using `TARGET=ARGS` (repeatable for other targets), and the runner maps `--cols`/`--rows` to each selected terminal's native geometry options.
 
 A quick caveat on why the gap is so large, especially on partial scroll regions: Gritty carries zero scrollback history (delegated to `tmux`), rotates a `uint16_t` row index table instead of moving cells during `DECSTBM` scrolls, scans ASCII with portable xsimd, and runs a single-threaded `kqueue` (macOS) or `epoll` (Linux) loop with 2 ms frame coalescing instead of synchronizing a separate PTY/render thread with a 10k-line history ring. On heavy non-CJK `unicode` streams where Gritty falls back to `utf8proc` and FreeType glyph loads, Alacritty edges ahead.
 

@@ -134,13 +134,6 @@ void VtParser::clear_sequence() noexcept {
     initialized_params_ = 0;
 }
 
-void VtParser::ensure_csi_param(int idx) noexcept {
-    // Slots are initialized monotonically, so omitted leading params also
-    // receive their default value instead of retaining the previous CSI.
-    for (int i = initialized_params_; i <= idx; ++i) params_[i] = Parameter{};
-    initialized_params_ = std::max(initialized_params_, idx + 1);
-}
-
 void VtParser::reset() noexcept {
     state_ = ParserState::Ground;
     clear_sequence();
@@ -237,7 +230,17 @@ void VtParser::feed(const uint8_t* data, size_t length) {
                         if (!advance_csi_param(byte)) break;
                         ++j;
                     } else if (byte >= 0x40 && byte <= 0x7e) {
-                        handle_csi(byte);
+                        if (!is_private_ && !has_greater_ && !has_less_ && !has_equal_) {
+                            if (byte == 'H' || byte == 'f') {
+                                engine_.set_cursor_pos(get_param(1, 1) - 1, get_param(0, 1) - 1);
+                            } else if (byte == 'm') {
+                                handle_sgr();
+                            } else {
+                                handle_csi(byte);
+                            }
+                        } else {
+                            handle_csi(byte);
+                        }
                         state_ = ParserState::Ground;
                         i = j + 1;
                         complete = true;
@@ -296,11 +299,6 @@ void VtParser::feed(const uint8_t* data, size_t length) {
 
 void VtParser::send_response(std::string_view response) {
     if (response_cb_) response_cb_(response);
-}
-
-int VtParser::get_param(int idx, int fallback) const noexcept {
-    // foot vt_param_get: zero, just like omission, selects the default.
-    return idx < param_count_ && params_[idx].value > 0 ? params_[idx].value : fallback;
 }
 
 void VtParser::append_string(uint8_t byte) {

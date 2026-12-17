@@ -80,6 +80,17 @@ struct Cell {
     constexpr bool operator==(const Cell&) const noexcept = default;
 };
 
+// Bit-chunk comparison of the four 32-bit cell words without bit-field
+// extraction; reserved attribute bits are always zero.
+[[nodiscard]] inline bool cell_equals(const Cell& a, const Cell& b) noexcept {
+    uint64_t aw0 = 0, aw1 = 0, bw0 = 0, bw1 = 0;
+    std::memcpy(&aw0, &a, sizeof(aw0));
+    std::memcpy(&aw1, reinterpret_cast<const uint8_t*>(&a) + sizeof(aw0), sizeof(aw1));
+    std::memcpy(&bw0, &b, sizeof(bw0));
+    std::memcpy(&bw1, reinterpret_cast<const uint8_t*>(&b) + sizeof(bw0), sizeof(bw1));
+    return aw0 == bw0 && aw1 == bw1;
+}
+
 static_assert(std::is_trivially_copyable_v<Cell> && std::is_standard_layout_v<Cell>);
 static_assert(sizeof(Cell) == 16, "Cell must be exactly 16 bytes for 128-bit SIMD");
 static_assert(offsetof(Cell, codepoint) == 0);

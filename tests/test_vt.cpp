@@ -477,6 +477,62 @@ TEST_CASE("CSI parameters are initialized lazily and never leak between sequence
     CHECK(static_cast<int>(engine.current_attrs().underline_style) == 1);
 }
 
+TEST_CASE("VtParser lazy colon subparameters reset between mixed and omitted sequences") {
+    TerminalEngine engine(8, 2);
+    VtParser parser(engine);
+
+    parser.feed("\x1b[38:2::10:20:30mA");
+    const auto& a = engine.grid().cell(0, 0);
+    CHECK(a.fg.is_rgb());
+    CHECK(a.fg.r() == 10);
+    CHECK(a.fg.g() == 20);
+    CHECK(a.fg.b() == 30);
+
+    parser.feed("\x1b[0;38:5:196mB");
+    const auto& b = engine.grid().cell(1, 0);
+    CHECK(b.fg.is_indexed());
+    CHECK(b.fg.index() == 196);
+    CHECK(b.attrs.underline_style == 0);
+
+    parser.feed("\x1b[0;4:3mC");
+    const auto& c = engine.grid().cell(2, 0);
+    CHECK(c.fg.is_default());
+    CHECK(c.attrs.underline_style == static_cast<uint16_t>(UnderlineStyle::Curly));
+
+    parser.feed("\x1b[0;38:2::40:50:60;4:2mD");
+    const auto& d = engine.grid().cell(3, 0);
+    CHECK(d.fg.is_rgb());
+    CHECK(d.fg.r() == 40);
+    CHECK(d.fg.g() == 50);
+    CHECK(d.fg.b() == 60);
+    CHECK(d.attrs.underline_style == static_cast<uint16_t>(UnderlineStyle::Double));
+
+    parser.feed("\x1b[0;38:5:7mE");
+    const auto& e = engine.grid().cell(4, 0);
+    CHECK(e.fg.is_indexed());
+    CHECK(e.fg.index() == 7);
+    CHECK(e.attrs.underline_style == 0);
+
+    // Incomplete truecolor with omitted fields must not reuse old subparams.
+    parser.feed("\x1b[0;38:2::70mF");
+    const auto& f = engine.grid().cell(5, 0);
+    CHECK(f.fg.is_default());
+    CHECK(f.attrs.underline_style == 0);
+
+    // Mixed omitted parameters: bold followed by an omitted reset parameter.
+    parser.feed("\x1b[1;mG");
+    const auto& g = engine.grid().cell(6, 0);
+    CHECK_FALSE(g.attrs.bold);
+    CHECK(g.attrs.underline_style == 0);
+
+    parser.feed("\x1b[;mH");
+    const auto& h = engine.grid().cell(7, 0);
+    CHECK(h.fg.is_default());
+    CHECK(h.bg.is_default());
+    CHECK_FALSE(h.attrs.bold);
+    CHECK(h.attrs.underline_style == 0);
+}
+
 TEST_CASE("Short ASCII runs and inline UTF-8 decode match byte-wise feeding") {
     const std::string payload = "a\xe4\xb8\xad" "b\xf0\x9f\x98\x80" "c";
     TerminalEngine whole(20, 2), split(20, 2);

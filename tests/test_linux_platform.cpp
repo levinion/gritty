@@ -340,6 +340,65 @@ TEST_CASE("ShmBufferPool alternates buffers and repairs only stale boxes") {
     CHECK(pool.allocation_count() == 2);
 }
 
+TEST_CASE("ShmBufferPool overwrite_region skips covered baseline bytes") {
+    {
+        ShmBufferPool pool;
+        pool.resize(8, 4);
+        auto* a = pool.get_back_buffer();
+        REQUIRE(a != nullptr);
+        fill_pixels(a, 0xFF111111u);
+        pool.prepare_present();
+        pool.did_present();
+        pool.release_all_for_test();
+
+        auto* b = pool.get_back_buffer();
+        REQUIRE(b != nullptr);
+        fill_pixels(b, 0xFF222222u);
+        pool.prepare_present();
+        gritty::util::PixmanRegion full(0, 0, 8, 4);
+        pool.did_present(&full);
+        pool.release_all_for_test();
+
+        const size_t copied = pool.copied_bytes();
+        gritty::util::PixmanRegion overwrite(0, 0, 8, 4);
+        auto* reused = pool.get_back_buffer(false, &overwrite);
+        REQUIRE(reused == a);
+        CHECK(pool.copied_bytes() == copied);
+        CHECK(pixman_image_get_data(reused)[0] == 0xFF111111u);
+    }
+    {
+        ShmBufferPool pool;
+        pool.resize(4, 2);
+        auto* a = pool.get_back_buffer();
+        REQUIRE(a != nullptr);
+        const int stride = pixman_image_get_stride(a) / 4;
+        for (int y = 0; y < 2; ++y)
+            for (int x = 0; x < 4; ++x)
+                pixman_image_get_data(a)[y * stride + x] = 0xA0000000u | static_cast<uint32_t>(y * 4 + x);
+        pool.prepare_present();
+        pool.did_present();
+        pool.release_all_for_test();
+
+        auto* b = pool.get_back_buffer();
+        REQUIRE(b != nullptr);
+        fill_pixels(b, 0xEEEEEEEEu);
+        pool.prepare_present();
+        gritty::util::PixmanRegion damage(1, 0, 2, 1);
+        pool.did_present(&damage);
+        pool.release_all_for_test();
+
+        const size_t copied = pool.copied_bytes();
+        gritty::util::PixmanRegion overwrite(1, 0, 1, 1);
+        auto* reused = pool.get_back_buffer(false, &overwrite);
+        REQUIRE(reused == a);
+        CHECK(pool.copied_bytes() - copied == 4);
+        const auto* data = pixman_image_get_data(reused);
+        CHECK(data[0] == 0xA0000000u);
+        CHECK(data[1] == 0xA0000001u);
+        CHECK(data[2] == 0xEEEEEEEEu);
+    }
+}
+
 TEST_CASE("ShmBufferPool skip_baseline_copy leaves copied_bytes untouched") {
     ShmBufferPool pool;
     pool.resize(32, 16);

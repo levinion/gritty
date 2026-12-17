@@ -13,6 +13,8 @@
 
 namespace gritty::render {
 
+struct TargetView;
+
 struct RenderConfig {
     uint32_t default_fg{0xffdddddd};
     uint32_t default_bg{0xff111111};
@@ -87,8 +89,17 @@ public:
         core::TerminalEngine& engine,
         pixman_image_t* target,
         util::PixmanRegion* damage_out = nullptr,
-        bool full_redraw = false
+        bool full_redraw = false,
+        pixman_image_t* scroll_source = nullptr
     );
+
+    [[nodiscard]] bool can_direct_scroll(
+        const core::TerminalEngine& engine,
+        const core::ScrollOp& op,
+        pixman_image_t* scroll_source,
+        int target_w,
+        int target_h
+    ) const noexcept;
 
     [[nodiscard]] static pixman_color_t to_pixman_color(uint32_t argb) noexcept;
 
@@ -104,7 +115,8 @@ private:
         int cell_h,
         const FontMetrics& metrics,
         const core::TerminalEngine& engine,
-        pixman_image_t* target
+        pixman_image_t* target,
+        const TargetView& view
     );
 
     // Background and foreground are drawn in separate passes per row: adjacent
@@ -121,7 +133,8 @@ private:
         int cell_w,
         int cell_h,
         const core::TerminalEngine& engine,
-        pixman_image_t* target
+        pixman_image_t* target,
+        const TargetView& view
     );
     [[nodiscard]] uint32_t resolve_foreground(
         const core::Cell& cell, const core::TerminalEngine& engine) const noexcept;
@@ -131,7 +144,7 @@ private:
     // Reuse one in-place 1x1 image for every solid color instead of allocating
     // pixman solid fills while rendering high-frequency SGR color changes.
     pixman_image_t* get_solid_fill(uint32_t argb);
-    void flush_glyph_batch(pixman_image_t* target);
+    void flush_glyph_batch(pixman_image_t* target, const TargetView& view);
     void render_cell_foreground(
         const core::Cell& cell,
         const core::CellExtra& extra,
@@ -141,7 +154,8 @@ private:
         int cell_h,
         const FontMetrics& metrics,
         const core::TerminalEngine& engine,
-        pixman_image_t* target
+        pixman_image_t* target,
+        const TargetView& view
     );
 
     void apply_pending_scrolls(
@@ -150,7 +164,8 @@ private:
         pixman_image_t* target,
         int cell_w,
         int cell_h,
-        util::PixmanRegion* damage_out
+        util::PixmanRegion* damage_out,
+        pixman_image_t* scroll_source = nullptr
     );
 
     void draw_placeholders(
@@ -192,7 +207,8 @@ private:
         const core::TerminalEngine& engine,
         int cell_w,
         int cell_h,
-        pixman_image_t* target
+        pixman_image_t* target,
+        const TargetView& view
     );
 
     void render_preedit(
@@ -201,7 +217,8 @@ private:
         int cell_h,
         const FontMetrics& metrics,
         pixman_image_t* target,
-        util::PixmanRegion* damage_out
+        util::PixmanRegion* damage_out,
+        const TargetView& view
     );
 
     void render_status_banner(
@@ -210,7 +227,8 @@ private:
         int cell_h,
         const FontMetrics& metrics,
         pixman_image_t* target,
-        util::PixmanRegion* damage_out
+        util::PixmanRegion* damage_out,
+        const TargetView& view
     );
 
     FontEngine& font_engine_;
@@ -245,6 +263,8 @@ private:
         int row{0};
         const void* handle{nullptr};
         pixman_image_t* mask{nullptr};
+        const uint8_t* mask_bits{nullptr};
+        int mask_stride{0};
         uint64_t atlas_key{0};
         bool mask_ref{false};
     };

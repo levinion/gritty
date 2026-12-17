@@ -669,12 +669,44 @@ void TerminalSession::render_pending_frame() {
     }
 
     const bool full_redraw = full_redraw_pending_;
-    pixman_image_t* back_buf = surface_->get_back_buffer_for_frame(full_redraw);
+    const auto& metrics = font_engine_.metrics();
+    const auto& grid = engine_.grid();
+    const int grid_w = grid.cols() * metrics.cell_width;
+    const int grid_h = grid.rows() * metrics.cell_height;
+
+    util::PixmanRegion overwrite_region;
+    if (!full_redraw && grid.cols() > 0 && grid.rows() > 0) {
+        for (int y = 0; y < grid.rows(); ++y) {
+            const auto& row = grid.row(y);
+            if (row.dirty && row.damage_start == 0 && row.damage_end >= grid.cols() - 1) {
+                overwrite_region.union_rect(
+                    padding_x_px_, padding_y_px_ + y * metrics.cell_height,
+                    static_cast<unsigned>(grid_w),
+                    static_cast<unsigned>(metrics.cell_height));
+            }
+        }
+    }
+
+    pixman_image_t* scroll_source = nullptr;
+    if (!full_redraw && padding_x_px_ == 0 && padding_y_px_ == 0 &&
+        surface_->pixel_width() == grid_w && surface_->pixel_height() == grid_h &&
+        grid.pending_scrolls().size() == 1) {
+        pixman_image_t* displayed = surface_->displayed_buffer();
+        const auto& op = grid.pending_scrolls().front();
+        if (renderer_.can_direct_scroll(engine_, op, displayed, grid_w, grid_h)) {
+            overwrite_region.union_rect(
+                0, op.top * metrics.cell_height,
+                static_cast<unsigned>(grid_w),
+                static_cast<unsigned>(op.region_rows() * metrics.cell_height));
+            scroll_source = displayed;
+        }
+    }
+
+    pixman_image_t* back_buf = surface_->get_back_buffer_for_frame(full_redraw, &overwrite_region);
     if (!back_buf) return;
 
     const int target_w = pixman_image_get_width(back_buf);
     const int target_h = pixman_image_get_height(back_buf);
-    const auto& metrics = font_engine_.metrics();
     const int content_w = std::min(engine_.cols() * metrics.cell_width,
                                    target_w - 2 * padding_x_px_);
     const int content_h = std::min(engine_.rows() * metrics.cell_height,
@@ -722,19 +754,26 @@ void TerminalSession::render_pending_frame() {
     }
 
     if (content_w > 0 && content_h > 0) {
-        const auto format = pixman_image_get_format(back_buf);
-        const int bpp = std::max(1, static_cast<int>(PIXMAN_FORMAT_BPP(format) / 8));
-        auto* pixels = reinterpret_cast<uint8_t*>(pixman_image_get_data(back_buf));
-        const int stride = pixman_image_get_stride(back_buf);
-        auto* content_bits = reinterpret_cast<uint32_t*>(
-            pixels + static_cast<size_t>(padding_y_px_) * stride +
-                static_cast<size_t>(padding_x_px_) * bpp);
-        util::PixmanImage content_view(pixman_image_create_bits(
-            format, content_w, content_h, content_bits, stride));
         util::PixmanRegion content_damage;
-        renderer_.render(engine_, content_view.get(), &content_damage, full_redraw);
+        if (padding_x_px_ == 0 && padding_y_px_ == 0 &&
+            content_w == target_w && content_h == target_h) {
+            renderer_.render(engine_, back_buf, &content_damage, full_redraw, scroll_source);
+        } else {
+            const auto format = pixman_image_get_format(back_buf);
+            const int bpp = std::max(1, static_cast<int>(PIXMAN_FORMAT_BPP(format) / 8));
+            auto* pixels = reinterpret_cast<uint8_t*>(pixman_image_get_data(back_buf));
+            const int stride = pixman_image_get_stride(back_buf);
+            auto* content_bits = reinterpret_cast<uint32_t*>(
+                pixels + static_cast<size_t>(padding_y_px_) * stride +
+                    static_cast<size_t>(padding_x_px_) * bpp);
+            util::PixmanImage content_view(pixman_image_create_bits(
+                format, content_w, content_h, content_bits, stride));
+            renderer_.render(engine_, content_view.get(), &content_damage, full_redraw, scroll_source);
+            if (!full_redraw && !content_damage.empty()) {
+                content_damage.translate(padding_x_px_, padding_y_px_);
+            }
+        }
         if (!full_redraw && !content_damage.empty()) {
-            content_damage.translate(padding_x_px_, padding_y_px_);
             damage_region_.union_region(content_damage);
         }
     }

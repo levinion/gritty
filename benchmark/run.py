@@ -224,6 +224,20 @@ def _cleanup_control(target: str, socket: Path | None) -> None:
     _kill_kitty_by_socket(socket)
 
 
+def _split_target_args(value: str) -> tuple[str, list[str]]:
+    target, sep, raw = value.partition("=")
+    if not sep or not target:
+        raise argparse.ArgumentTypeError(
+            "expected TARGET=ARGS (for example: foot=\"-f monospace:size=11.25\")")
+    if target not in SUPPORTED_TARGETS:
+        raise argparse.ArgumentTypeError(
+            f"unknown target '{target}' (choices: {', '.join(SUPPORTED_TARGETS)})")
+    try:
+        return target, shlex.split(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid target args for '{target}': {exc}") from exc
+
+
 def _terminal_command(
     target: str,
     binary: str,
@@ -232,12 +246,15 @@ def _terminal_command(
     rows: int,
     config: Path | None,
     socket: Path | None,
+    extra_args: list[str] | None = None,
 ) -> list[str]:
     command: list[str] = [binary]
     if target == "gritty":
         command += ["--standalone", "--cols", str(cols), "--rows", str(rows)]
         if config is not None:
             command += ["--config", str(config)]
+        if extra_args:
+            command += list(extra_args)
         command += ["--", *inner]
     elif target == "alacritty":
         if socket is None:
@@ -248,8 +265,10 @@ def _terminal_command(
         command += [
             "-o", f"window.dimensions.columns={cols}",
             "-o", f"window.dimensions.lines={rows}",
-            "-e", *inner,
         ]
+        if extra_args:
+            command += list(extra_args)
+        command += ["-e", *inner]
     elif target == "kitty":
         if socket is None:
             raise RuntimeError("kitty control socket is required")
@@ -262,16 +281,24 @@ def _terminal_command(
             "-o", "remember_window_size=no",
             "-o", f"initial_window_width={cols}c",
             "-o", f"initial_window_height={rows}c",
-            *inner,
         ]
+        if extra_args:
+            command += list(extra_args)
+        command += inner
     elif target == "ghostty":
         if config is not None:
             command += [f"--config-file={config}"]
-        command += [f"--window-width={cols}", f"--window-height={rows}", "-e", *inner]
+        command += [f"--window-width={cols}", f"--window-height={rows}"]
+        if extra_args:
+            command += list(extra_args)
+        command += ["-e", *inner]
     elif target == "foot":
         if config is not None:
             command += [f"--config={config}"]
-        command += ["-w", f"{cols}x{rows}", *inner]
+        command += ["-W", f"{cols}x{rows}"]
+        if extra_args:
+            command += list(extra_args)
+        command += inner
     return command
 
 
@@ -351,19 +378,24 @@ def run_once(
         shell_cmd = f"{shell_cmd}; status=$?; echo $status > {shlex.quote(str(done_path))}; exit $status"
         if gate is not None:
             shell_cmd = f"while [ ! -f {shlex.quote(str(gate))} ]; do sleep 0.01; done; {shell_cmd}"
+        if args.no_opost:
+            shell_cmd = f"stty -opost; {shell_cmd}"
         inner = ["/bin/sh", "-c", shell_cmd]
 
         target_config: Path | None = None
         if not args.use_user_config:
-            if target == "gritty" and args.config is not None:
-                target_config = args.config.resolve()
+            if target == "gritty":
+                target_config = args.config.resolve() if args.config is not None else empty_cfg
             elif target != "kitty":
-                target_config = empty_cfg
+                target_config = (
+                    args.peer_config.resolve() if args.peer_config is not None else empty_cfg
+                )
 
         command = _terminal_command(
             target, binary, inner, args.cols, args.rows,
             target_config,
             socket,
+            args.target_args_map.get(target),
         )
         stderr_path = work / "terminal.stderr"
         started = time.monotonic()
@@ -475,6 +507,24 @@ def main() -> int:
     parser.add_argument("--cols", type=int, default=160)
     parser.add_argument("--rows", type=int, default=48)
     parser.add_argument("--config", type=Path, help="Optional gritty config file")
+    parser.add_argument(
+        "--peer-config",
+        type=Path,
+        help="Optional config file for non-gritty terminals instead of an empty one",
+    )
+    parser.add_argument(
+        "--target-args",
+        action="append",
+        type=_split_target_args,
+        default=[],
+        metavar="TARGET=ARGS",
+        help="Extra CLI arguments for one target (repeatable; ARGS is shell-quoted), e.g. \"foot=-f monospace:size=11.25 -o dpi-aware=no\"",
+    )
+    parser.add_argument(
+        "--no-opost",
+        action="store_true",
+        help="Run stty -opost in the terminal child shell before vtebench",
+    )
     parser.add_argument("--use-user-config", action="store_true", help="Use each terminal's ~/.config instead of an empty default config")
     parser.add_argument("--warmup", type=int, default=2, help="vtebench --warmup iterations")
     parser.add_argument("--min-bytes", type=int, default=16_777_216, help="vtebench --min-bytes per sample")
@@ -485,6 +535,9 @@ def main() -> int:
     parser.add_argument("--save-dat", type=Path, help="Directory to store raw upstream .dat files")
     parser.add_argument("--no-nix", action="store_true", help="Do not auto-launch nix develop .#throughput")
     args = parser.parse_args()
+    args.target_args_map: dict[str, list[str]] = {}
+    for target, extra in args.target_args:
+        args.target_args_map.setdefault(target, []).extend(extra)
 
     if args.warmup < 0 or args.min_bytes < 1 or args.max_samples < 1 or args.max_secs < 1 or args.ab_rounds < 1:
         raise SystemExit("Numeric parameters must be positive (--warmup >= 0)")

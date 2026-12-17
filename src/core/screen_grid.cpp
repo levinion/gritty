@@ -149,7 +149,7 @@ void ScreenGrid::set_cell(int x, int y, const Cell& c) noexcept {
         r.mark_dirty(x - 1);
         r.note_written(x - 1);
     }
-    if (target != c) {
+    if (!cell_equals(target, c)) {
         target = c;
         r.mark_dirty(x);
         r.note_written(x);

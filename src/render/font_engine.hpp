@@ -48,6 +48,8 @@ struct ShapedCluster {
 
 struct CachedGlyph {
     util::PixmanImage mask;
+    const uint8_t* mask_bits{nullptr};
+    int mask_stride{0};
     int bearing_x{0};
     int bearing_y{0};
     int width{0};

@@ -470,6 +470,80 @@ TEST_CASE("Scrolling moves pixels in place and still matches a full redraw") {
     CHECK(sparse_renderer.stats().scroll_moves == moves + 1);
 }
 
+TEST_CASE("Single-region direct scroll source matches repaint") {
+    FontEngine fonts;
+    if (const auto path = find_test_font(); !path.empty()) (void)fonts.load_font(path, 12.0);
+    const auto& metrics = fonts.metrics();
+    const int cols = 8, rows = 4;
+    const int width = cols * metrics.cell_width;
+    const int height = rows * metrics.cell_height;
+
+    auto copy_frame = [](pixman_image_t* src, pixman_image_t* dst) {
+        REQUIRE(pixman_image_get_stride(src) == pixman_image_get_stride(dst));
+        std::memcpy(pixman_image_get_data(dst), pixman_image_get_data(src),
+            static_cast<size_t>(pixman_image_get_stride(src)) *
+                static_cast<size_t>(pixman_image_get_height(src)));
+    };
+
+    auto populate = [&](TerminalEngine& engine, VtParser& parser, int top, int bottom, int cursor_row) {
+        parser.feed("\x1b[0;48;5;196mA1A1A1A1\r\n");
+        parser.feed("\x1b[0;48;5;46mB2B2B2B2\r\n");
+        parser.feed("\x1b[0;48;5;21mC3C3C3C3\r\n");
+        parser.feed("\x1b[0;48;5;226mD4D4D4D4\x1b[0m");
+        engine.set_margins(top, bottom);
+        engine.set_cursor_pos(2, cursor_row);
+    };
+    auto scroll_and_edit = [&](TerminalEngine& engine, VtParser& parser, int top, int bottom) {
+        parser.feed("\n"); // Cursor on the bottom margin: one scroll of [top..bottom].
+        engine.set_cursor_pos(0, bottom);
+        parser.feed("\x1b[0;48;5;201mNEW\x1b[0m");
+        engine.set_cursor_pos(4, top); // Partial dirty row inside the moved region.
+        parser.feed("\x1b[0;48;5;51mQ\x1b[0m");
+    };
+
+    auto run_case = [&](int top, int bottom, int cursor_row) {
+        TerminalEngine direct_engine(cols, rows);
+        TerminalEngine repaint_engine(cols, rows);
+        VtParser direct_parser(direct_engine);
+        VtParser repaint_parser(repaint_engine);
+        direct_engine.set_cursor_visible(true);
+        repaint_engine.set_cursor_visible(true);
+        populate(direct_engine, direct_parser, top, bottom, cursor_row);
+        populate(repaint_engine, repaint_parser, top, bottom, cursor_row);
+
+        gritty::util::PixmanImage source(pixman_image_create_bits(
+            PIXMAN_a8r8g8b8, width, height, nullptr, 0));
+        gritty::util::PixmanImage direct(pixman_image_create_bits(
+            PIXMAN_a8r8g8b8, width, height, nullptr, 0));
+        gritty::util::PixmanImage repaint(pixman_image_create_bits(
+            PIXMAN_a8r8g8b8, width, height, nullptr, 0));
+        CpuRenderer direct_renderer(fonts);
+        direct_renderer.set_scroll_mode(CpuRenderer::ScrollMode::AlwaysMove);
+        CpuRenderer repaint_renderer(fonts);
+        repaint_renderer.set_scroll_mode(CpuRenderer::ScrollMode::Repaint);
+        direct_renderer.render(direct_engine, source.get(), nullptr, true);
+        repaint_renderer.render(repaint_engine, repaint.get(), nullptr, true);
+        copy_frame(source.get(), direct.get());
+        copy_frame(source.get(), repaint.get());
+        scroll_and_edit(repaint_engine, repaint_parser, top, bottom);
+        scroll_and_edit(direct_engine, direct_parser, top, bottom);
+
+        const auto moves = direct_renderer.stats().scroll_moves;
+        const auto repaints = repaint_renderer.stats().scroll_repaints;
+        direct_renderer.render(direct_engine, direct.get(), nullptr, false, source.get());
+        repaint_renderer.render(repaint_engine, repaint.get(), nullptr, false);
+        CHECK(direct_renderer.stats().scroll_moves == moves + 1);
+        CHECK(repaint_renderer.stats().scroll_repaints == repaints + 1);
+        CHECK(std::memcmp(pixman_image_get_data(direct.get()),
+            pixman_image_get_data(repaint.get()),
+            static_cast<size_t>(pixman_image_get_stride(direct.get())) *
+                static_cast<size_t>(height)) == 0);
+    };
+
+    run_case(0, 3, 3); // Whole-screen scroll with cursor row shift.
+    run_case(1, 3, 3); // Bottom partial scroll region; row 0 stays fixed.
+}
+
 TEST_CASE("Batched background runs and inverse video keep exact colors") {
     FontEngine fonts;
     TerminalEngine engine(8, 1);
