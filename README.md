@@ -254,18 +254,18 @@ On Linux/Wayland, the same suite against [`foot`](https://codeberg.org/dnkl/foot
 
 | Workload | Gritty (ms) | foot (ms) | Ratio |
 |---|---:|---:|---:|
-| `cursor_motion` | 49.0 | **36.0** | 1.36x |
-| `dense_cells` | 63.0 | **46.0** | 1.37x |
-| `light_cells` | **20.0** | 34.0 | 0.59x |
-| `medium_cells` | **43.0** | 64.0 | 0.67x |
-| `scrolling` | 252.0 | **161.0** | 1.57x |
-| `scrolling_bottom_region` | 257.0 | **163.0** | 1.58x |
-| `scrolling_bottom_small_region` | **255.0** | 281.5 | 0.91x |
-| `scrolling_fullscreen` | **24.0** | 33.0 | 0.73x |
-| `scrolling_top_region` | **256.0** | 417.0 | 0.61x |
-| `scrolling_top_small_region` | **254.0** | 290.0 | 0.88x |
-| `sync_medium_cells` | **54.0** | 78.5 | 0.69x |
-| `unicode` | **51.0** | 98.0 | 0.52x |
+| `cursor_motion` | **32.0** | 37.0 | 0.86x |
+| `dense_cells` | **36.0** | 47.0 | 0.77x |
+| `light_cells` | **19.0** | 34.0 | 0.56x |
+| `medium_cells` | **33.0** | 64.5 | 0.51x |
+| `scrolling` | **29.0** | 161.5 | 0.18x |
+| `scrolling_bottom_region` | **26.5** | 163.0 | 0.16x |
+| `scrolling_bottom_small_region` | **23.0** | 283.0 | 0.08x |
+| `scrolling_fullscreen` | **21.0** | 33.0 | 0.64x |
+| `scrolling_top_region` | **23.0** | 416.0 | 0.06x |
+| `scrolling_top_small_region` | **23.0** | 293.0 | 0.08x |
+| `sync_medium_cells` | **46.0** | 77.5 | 0.59x |
+| `unicode` | **53.0** | 98.5 | 0.54x |
 
 Both terminals run at `160×48` cells with `monospace` at 11.25 pt / 96 DPI: Gritty uses its Linux defaults (empty config), while foot is launched with `-f monospace:size=11.25 -o dpi-aware=no -W 160x48` (characters). PTY output post-processing is disabled (`stty -opost`) so the 8M-newline scrolling workloads measure terminal work rather than Linux `n_tty` ONLCR expansion. Values are medians over 60 samples per terminal and workload (three independent Weston sessions × 20 samples, alternating Gritty → foot, foot → Gritty, Gritty → foot; `vtebench` warmup 2, min-bytes 16 MiB, max-samples 20, max-secs 60, with the upstream 12-workload corpus). Ratio = Gritty / foot (< 1.00x means Gritty is faster). The headless/pixman results are not directly comparable to the macOS table above.
 

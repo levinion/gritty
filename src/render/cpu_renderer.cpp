@@ -614,8 +614,13 @@ void CpuRenderer::render(
                     glyph_batch_.size() < kMinGlyphBatch) {
                     retain_batch_masks();
                 }
-                const CachedGlyph* glyph = font_engine_.get_glyph(
-                    cp, cell.attrs.bold, cell.attrs.italic);
+                const FastAsciiGlyph* fast_ascii =
+                    (cp >= 0x20 && cp <= 0x7e)
+                    ? font_engine_.fast_ascii_glyph(cp, cell.attrs.bold, cell.attrs.italic)
+                    : nullptr;
+                const CachedGlyph* glyph = (fast_ascii && fast_ascii->cached)
+                    ? fast_ascii->cached
+                    : font_engine_.get_glyph(cp, cell.attrs.bold, cell.attrs.italic);
                 const int span_w = cell_w * (cell.attrs.width > 1 ? cell.attrs.width : 1);
                 if (glyph && glyph->mask.valid() && glyph->width > 0 && glyph->height > 0 &&
                     !glyph->is_color && !glyph->is_subpixel &&
@@ -704,7 +709,8 @@ void CpuRenderer::render(
             }
 
             flush_glyph_batch(target, view);
-            render_cell_foreground(cell, extra, x, y, cell_w, cell_h, metrics, engine, target, view);
+            render_cell_foreground(cell, extra, x, y, cell_w, cell_h,
+                metrics, engine, target, view, !has_images && !has_placeholders);
         }
         row.reset_damage();
     }
@@ -1772,7 +1778,8 @@ void CpuRenderer::render_cell(
     };
     pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &bg_pcol, 1, &bg_rect);
     if (!cell.attrs.invisible)
-        render_cell_foreground(cell, extra, col, row, cell_w, cell_h, metrics, engine, target, view);
+        render_cell_foreground(cell, extra, col, row, cell_w, cell_h,
+            metrics, engine, target, view, false);
 }
 
 void CpuRenderer::render_cell_foreground(
@@ -1785,7 +1792,8 @@ void CpuRenderer::render_cell_foreground(
     const FontMetrics& metrics,
     const core::TerminalEngine& engine,
     pixman_image_t* target,
-    const TargetView& view
+    const TargetView& view,
+    bool allow_solid_bg
 ) {
     if (cell.attrs.width == 0 || cell.attrs.invisible) return;
     // Unicode image placeholder: the image tile is drawn by the placeholder
@@ -1865,7 +1873,8 @@ void CpuRenderer::render_cell_foreground(
                 const int gx = px + glyph->bearing_x;
                 const int gy = py + metrics.ascent - glyph->bearing_y;
                 bool done = false;
-                if (extra.combining_idx == 0 && cell.attrs.width == 1 &&
+                if (allow_solid_bg && !glyph->is_color && !glyph->is_subpixel &&
+                    extra.combining_idx == 0 && cell.attrs.width == 1 &&
                     (fg_argb >> 24) == 0xff && glyph->mask_bits &&
                     glyph_fits_cell(*glyph, span_w, cell_h, metrics)) {
                     const uint32_t bg_argb = effective_background(cell, engine);

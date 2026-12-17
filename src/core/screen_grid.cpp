@@ -195,7 +195,7 @@ void ScreenGrid::set_cell(int x, int y, const Cell& c) noexcept {
         r.mark_dirty(x - 1);
     }
     if (!cell_equals(r.blank_cell, c)) {
-        r.materialize_up_to(x);
+        if (x > r.valid_cols) r.materialize_up_to(x);
         r.cells[static_cast<size_t>(x)] = c;
         r.valid_cols = x + 1;
         r.mark_dirty(x);

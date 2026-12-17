@@ -1858,3 +1858,111 @@ TEST_CASE("Solid-background A8 blend matches opaque view blend bit for bit") {
     CHECK_FALSE(blend_a8_opaque_over_solid_bg(
         view_a, fg, 0x80203040u, mask.data(), mask_stride, w, h, 0, 0));
 }
+
+TEST_CASE("Opaque LCD subpixel glyphs bypass solid-background fast blend") {
+    const auto path = find_test_font();
+    REQUIRE(!path.empty());
+    double chosen_pt = 0.0;
+    for (double pt = 13.0; pt >= 7.0 && chosen_pt == 0.0; pt -= 0.5) {
+        FontEngine probe_fonts(AntialiasMode::SubpixelLcd);
+        if (!probe_fonts.load_font(path, pt, 96)) continue;
+        const CachedGlyph* g = probe_fonts.get_glyph(U'M', false, false);
+        if (!g || !g->is_subpixel) continue;
+        const auto& m = probe_fonts.metrics();
+        const int top = m.ascent - g->bearing_y;
+        if (g->bearing_x >= 0 && g->bearing_x + g->width <= m.cell_width &&
+            top >= 0 && top + g->height <= m.cell_height) {
+            chosen_pt = pt;
+        }
+    }
+    REQUIRE(chosen_pt != 0.0);
+    FontEngine fonts(AntialiasMode::SubpixelLcd);
+    REQUIRE(fonts.load_font(path, chosen_pt, 96));
+    const CachedGlyph* probe = fonts.get_glyph(U'M', false, false);
+    REQUIRE(probe != nullptr);
+    REQUIRE(probe->is_subpixel);
+
+    RenderConfig cfg;
+    cfg.default_bg = 0xff000000;
+    cfg.default_fg = 0xffffffff;
+    cfg.render_cursor = false;
+
+    TerminalEngine engine(1, 1);
+    engine.set_cursor_visible(false);
+    engine.print_char(U'M');
+
+    const int cw = fonts.metrics().cell_width;
+    const int ch = fonts.metrics().cell_height;
+    gritty::util::PixmanImage actual(pixman_image_create_bits(
+        PIXMAN_a8r8g8b8, cw, ch, nullptr, 0));
+    CpuRenderer renderer(fonts, cfg);
+    renderer.render(engine, actual.get(), nullptr, true);
+
+    gritty::util::PixmanImage expected(pixman_image_create_bits(
+        PIXMAN_a8r8g8b8, cw, ch, nullptr, 0));
+    const int stride = expected.stride() / 4;
+    std::fill_n(expected.data(), static_cast<size_t>(stride) * ch, cfg.default_bg);
+    uint32_t fg_pixel = cfg.default_fg;
+    gritty::util::PixmanImage solid(pixman_image_create_bits(
+        PIXMAN_x8r8g8b8, 1, 1, &fg_pixel, 4));
+    pixman_image_set_repeat(solid.get(), PIXMAN_REPEAT_NORMAL);
+    pixman_image_composite32(PIXMAN_OP_OVER, solid.get(), probe->mask.get(),
+        expected.get(), 0, 0, 0, 0, probe->bearing_x,
+        fonts.metrics().ascent - probe->bearing_y, probe->width, probe->height);
+    CHECK(std::memcmp(actual.data(), expected.data(),
+        static_cast<size_t>(stride) * ch * sizeof(uint32_t)) == 0);
+}
+
+TEST_CASE("Background image under decorated glyph is not replaced by cell background") {
+    const auto path = find_test_font();
+    REQUIRE(!path.empty());
+    FontEngine fonts;
+    REQUIRE(fonts.load_font(path, 13.0, 96));
+    RenderConfig cfg;
+    cfg.render_cursor = false;
+
+    auto make_engine = [&](bool decorated) {
+        auto engine = std::make_unique<TerminalEngine>(1, 1);
+        engine->set_cursor_visible(false);
+        Cell text;
+        text.codepoint = U'x';
+        text.fg = Color::make_rgb(0xff, 0xff, 0xff);
+        text.bg = Color::make_rgb(0x10, 0x10, 0x10);
+        if (decorated) {
+            const uint16_t id = engine->get_or_create_hyperlink_id("https://example.com");
+            engine->grid().set_cell_with_extra(0, 0, text, CellExtra{.hyperlink_id = id});
+        } else {
+            engine->grid().set_cell(0, 0, text);
+        }
+        gritty::util::PixmanImage red(pixman_image_create_bits(PIXMAN_a8r8g8b8, 1, 1, nullptr, 0));
+        red.data()[0] = 0xffff0000u;
+        PlacedImage below;
+        below.image.reset(pixman_image_ref(red.get()));
+        below.col = 0;
+        below.row = 0;
+        below.cols = 1;
+        below.rows = 1;
+        below.z_index = -1;
+        engine->place_image(std::move(below));
+        return engine;
+    };
+
+    auto decorated = make_engine(true);
+    auto plain = make_engine(false);
+    const int cw = fonts.metrics().cell_width;
+    const int ch = fonts.metrics().cell_height;
+    gritty::util::PixmanImage a(pixman_image_create_bits(PIXMAN_a8r8g8b8, cw, ch, nullptr, 0));
+    gritty::util::PixmanImage b(pixman_image_create_bits(PIXMAN_a8r8g8b8, cw, ch, nullptr, 0));
+    CpuRenderer ra(fonts, cfg), rb(fonts, cfg);
+    ra.render(*decorated, a.get(), nullptr, true);
+    rb.render(*plain, b.get(), nullptr, true);
+
+    const int underline_y = fonts.metrics().ascent + fonts.metrics().underline_pos;
+    for (int y = 0; y < std::min(ch, underline_y); ++y) {
+        CHECK(std::memcmp(
+            reinterpret_cast<const uint8_t*>(a.data()) + static_cast<size_t>(y) * a.stride(),
+            reinterpret_cast<const uint8_t*>(b.data()) + static_cast<size_t>(y) * b.stride(),
+            static_cast<size_t>(cw) * sizeof(uint32_t)) == 0);
+    }
+    CHECK(a.data()[(ch - 1) * (a.stride() / 4)] == 0xffff0000u);
+}

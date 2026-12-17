@@ -193,7 +193,8 @@ private:
         const FontMetrics& metrics,
         const core::TerminalEngine& engine,
         pixman_image_t* target,
-        const TargetView& view
+        const TargetView& view,
+        bool allow_solid_bg
     );
 
     void apply_pending_scrolls(
