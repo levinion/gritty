@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: [self-hosted, macOS, ARM64, gritty-macos]
+    runs-on: macos-26
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     outputs:
