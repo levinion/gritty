@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: macos-26
+    runs-on: [self-hosted, macOS, ARM64, gritty-macos]
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     outputs:
@@ -26,6 +26,7 @@ jobs:
 
       - name: Configure release build
         run: |
+          rm -rf build/release
           meson setup build/release \
             --buildtype=release \
             -Db_lto=true \
