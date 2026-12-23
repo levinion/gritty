@@ -48,7 +48,10 @@ public:
 
     void resize(int pixel_width, int pixel_height, double scale) override;
     pixman_image_t* get_back_buffer() override;
+    [[nodiscard]] bool uses_overwrite_region() const noexcept override { return true; }
     pixman_image_t* get_back_buffer_for_frame(bool full_redraw) override;
+    pixman_image_t* get_back_buffer_for_frame(
+        bool full_redraw, const util::PixmanRegion* overwrite_region) override;
     [[nodiscard]] bool is_ready() const noexcept override { return native_view_ != nullptr; }
     void present(const util::PixmanRegion& damage) override;
     bool request_frame() override;

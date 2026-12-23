@@ -98,7 +98,8 @@ public:
         return get_back_buffer();
     }
     // `overwrite_region` is a full-buffer region that this frame will fully
-    // replace, allowing SHM baseline repair to skip copying those pixels.
+    // replace, allowing baseline repair (IOSurface/SHM) to skip copying it.
+    [[nodiscard]] virtual bool uses_overwrite_region() const noexcept { return false; }
     virtual pixman_image_t* get_back_buffer_for_frame(
         bool full_redraw, const util::PixmanRegion* overwrite_region) {
         (void)overwrite_region;

@@ -368,6 +368,7 @@ void TerminalSession::handle_pty_read() {
     bool hit_budget = false;
     bool should_exit = false;
     size_t total_read = 0;
+    int consecutive_empty_reads = 0;
     constexpr size_t kByteBudget = 1024 * 1024;
     constexpr size_t kTimingThreshold = 64 * 1024;
     constexpr auto kTimeBudget = std::chrono::milliseconds(2);
@@ -385,6 +386,7 @@ void TerminalSession::handle_pty_read() {
         ssize_t n = pty_.read(std::span<uint8_t>(read_buf_.data(), req));
         if (n > 0) {
             got_data = true;
+            consecutive_empty_reads = 0;
             const auto bytes = static_cast<size_t>(n);
             budget -= bytes;
             total_read += bytes;
@@ -422,6 +424,18 @@ void TerminalSession::handle_pty_read() {
                 } else {
                     should_exit = true;
                 }
+                break;
+            }
+            // macOS PTYs return at most 1 KiB per read. A fast parse can drain
+            // each chunk before the peer refills the PTY, causing an EAGAIN and
+            // a CFRunLoop/epoll wakeup per chunk. Retry the non-blocking read a
+            // bounded number of times to stay in this callback while the peer
+            // catches up; interactive/short bursts skip the retry loop.
+            constexpr int kMaxConsecutiveReadRetries = 32;
+            if (got_data && total_read >= 256 &&
+                consecutive_empty_reads < kMaxConsecutiveReadRetries) {
+                ++consecutive_empty_reads;
+                continue;
             }
             break;
         }
@@ -674,8 +688,10 @@ void TerminalSession::render_pending_frame() {
     const int grid_w = grid.cols() * metrics.cell_width;
     const int grid_h = grid.rows() * metrics.cell_height;
 
+    const bool uses_overwrite_region = surface_->uses_overwrite_region();
     util::PixmanRegion overwrite_region;
-    if (!full_redraw && grid.cols() > 0 && grid.rows() > 0) {
+    pixman_image_t* scroll_source = nullptr;
+    if (uses_overwrite_region && !full_redraw && grid.cols() > 0 && grid.rows() > 0) {
         for (int y = 0; y < grid.rows(); ++y) {
             const auto& row = grid.row(y);
             if (row.dirty && row.damage_start == 0 && row.damage_end >= grid.cols() - 1) {
@@ -685,24 +701,23 @@ void TerminalSession::render_pending_frame() {
                     static_cast<unsigned>(metrics.cell_height));
             }
         }
-    }
-
-    pixman_image_t* scroll_source = nullptr;
-    if (!full_redraw && padding_x_px_ == 0 && padding_y_px_ == 0 &&
-        surface_->pixel_width() == grid_w && surface_->pixel_height() == grid_h &&
-        grid.pending_scrolls().size() == 1) {
-        pixman_image_t* displayed = surface_->displayed_buffer();
-        const auto& op = grid.pending_scrolls().front();
-        if (renderer_.can_direct_scroll(engine_, op, displayed, grid_w, grid_h)) {
-            overwrite_region.union_rect(
-                0, op.top * metrics.cell_height,
-                static_cast<unsigned>(grid_w),
-                static_cast<unsigned>(op.region_rows() * metrics.cell_height));
-            scroll_source = displayed;
+        if (padding_x_px_ == 0 && padding_y_px_ == 0 &&
+            surface_->pixel_width() == grid_w && surface_->pixel_height() == grid_h &&
+            grid.pending_scrolls().size() == 1) {
+            pixman_image_t* displayed = surface_->displayed_buffer();
+            const auto& op = grid.pending_scrolls().front();
+            if (renderer_.can_direct_scroll(engine_, op, displayed, grid_w, grid_h)) {
+                overwrite_region.union_rect(
+                    0, op.top * metrics.cell_height,
+                    static_cast<unsigned>(grid_w),
+                    static_cast<unsigned>(op.region_rows() * metrics.cell_height));
+                scroll_source = displayed;
+            }
         }
     }
 
-    pixman_image_t* back_buf = surface_->get_back_buffer_for_frame(full_redraw, &overwrite_region);
+    pixman_image_t* back_buf = surface_->get_back_buffer_for_frame(
+        full_redraw, uses_overwrite_region ? &overwrite_region : nullptr);
     if (!back_buf) return;
 
     const int target_w = pixman_image_get_width(back_buf);

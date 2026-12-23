@@ -35,6 +35,7 @@ public:
     void resize(int pixel_width, int pixel_height, double scale) override;
     pixman_image_t* get_back_buffer() override;
     pixman_image_t* get_back_buffer_for_frame(bool full_redraw) override;
+    [[nodiscard]] bool uses_overwrite_region() const noexcept override { return true; }
     pixman_image_t* get_back_buffer_for_frame(
         bool full_redraw, const util::PixmanRegion* overwrite_region) override;
     [[nodiscard]] pixman_image_t* displayed_buffer() const noexcept override;

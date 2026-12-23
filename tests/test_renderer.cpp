@@ -1863,22 +1863,28 @@ TEST_CASE("Opaque LCD subpixel glyphs bypass solid-background fast blend") {
     const auto path = find_test_font();
     REQUIRE(!path.empty());
     double chosen_pt = 0.0;
+    char32_t chosen_cp = 0;
     for (double pt = 13.0; pt >= 7.0 && chosen_pt == 0.0; pt -= 0.5) {
         FontEngine probe_fonts(AntialiasMode::SubpixelLcd);
         if (!probe_fonts.load_font(path, pt, 96)) continue;
-        const CachedGlyph* g = probe_fonts.get_glyph(U'M', false, false);
-        if (!g || !g->is_subpixel) continue;
         const auto& m = probe_fonts.metrics();
-        const int top = m.ascent - g->bearing_y;
-        if (g->bearing_x >= 0 && g->bearing_x + g->width <= m.cell_width &&
-            top >= 0 && top + g->height <= m.cell_height) {
-            chosen_pt = pt;
+        for (char32_t cp = U'!'; cp <= U'~'; ++cp) {
+            const CachedGlyph* g = probe_fonts.get_glyph(cp, false, false);
+            if (!g || !g->is_subpixel || g->width <= 0 || g->height <= 0) continue;
+            const int top = m.ascent - g->bearing_y;
+            if (g->bearing_x >= 0 && g->bearing_x + g->width <= m.cell_width &&
+                top >= 0 && top + g->height <= m.cell_height) {
+                chosen_pt = pt;
+                chosen_cp = cp;
+                break;
+            }
         }
     }
     REQUIRE(chosen_pt != 0.0);
+    REQUIRE(chosen_cp != 0);
     FontEngine fonts(AntialiasMode::SubpixelLcd);
     REQUIRE(fonts.load_font(path, chosen_pt, 96));
-    const CachedGlyph* probe = fonts.get_glyph(U'M', false, false);
+    const CachedGlyph* probe = fonts.get_glyph(chosen_cp, false, false);
     REQUIRE(probe != nullptr);
     REQUIRE(probe->is_subpixel);
 
@@ -1889,7 +1895,7 @@ TEST_CASE("Opaque LCD subpixel glyphs bypass solid-background fast blend") {
 
     TerminalEngine engine(1, 1);
     engine.set_cursor_visible(false);
-    engine.print_char(U'M');
+    engine.print_char(chosen_cp);
 
     const int cw = fonts.metrics().cell_width;
     const int ch = fonts.metrics().cell_height;

@@ -233,18 +233,18 @@ Running [`alacritty/vtebench`](https://github.com/alacritty/vtebench) on Apple S
 
 | Workload | Gritty (ms) | Alacritty (ms) | Ratio |
 |---|---:|---:|---:|
-| `cursor_motion` | **70.0** | 81.0 | 0.86x |
-| `dense_cells` | **68.0** | 93.5 | 0.73x |
-| `light_cells` | **101.0** | 109.5 | 0.92x |
-| `scrolling` | **192.0** | 275.5 | 0.70x |
-| `scrolling_bottom_region` | **214.5** | 807.0 | 0.27x |
-| `scrolling_bottom_small_region` | **199.0** | 996.0 | 0.20x |
-| `scrolling_fullscreen` | **89.5** | 135.5 | 0.66x |
-| `scrolling_top_region` | **211.5** | 485.0 | 0.44x |
-| `scrolling_top_small_region` | **196.0** | 317.5 | 0.62x |
-| `unicode` | 117.5 | **105.5** | 1.11x |
+| `cursor_motion` | **55.0** | 73.0 | 0.75x |
+| `dense_cells` | **47.5** | 93.0 | 0.51x |
+| `light_cells` | **39.0** | 95.0 | 0.41x |
+| `scrolling` | **139.0** | 224.0 | 0.62x |
+| `scrolling_bottom_region` | **172.5** | 811.0 | 0.21x |
+| `scrolling_bottom_small_region` | **171.0** | 971.0 | 0.18x |
+| `scrolling_fullscreen` | **44.0** | 107.0 | 0.41x |
+| `scrolling_top_region` | **172.0** | 481.0 | 0.36x |
+| `scrolling_top_small_region` | **172.0** | 277.0 | 0.62x |
+| `unicode` | **68.0** | 95.5 | 0.71x |
 
-Median over 20 runs (`n=12`/`10` for Alacritty's slowest region cases). Reproduce with:
+Median over 20 runs (`n=13`/`11` for Alacritty's slowest region cases). Reproduce with:
 
 ```sh
 python3 benchmark/run.py --targets gritty,alacritty
@@ -277,7 +277,7 @@ python3 benchmark/run.py --targets gritty,foot --target-args="foot=-f monospace:
 
 `--no-opost` runs `stty -opost` in the child shell, `--target-args` passes target-specific flags using `TARGET=ARGS` (repeatable for other targets), and the runner maps `--cols`/`--rows` to each selected terminal's native geometry options.
 
-A quick caveat on why the gap is so large, especially on partial scroll regions: Gritty carries zero scrollback history (delegated to `tmux`), rotates a `uint16_t` row index table instead of moving cells during `DECSTBM` scrolls, scans ASCII with portable xsimd, and runs a single-threaded `kqueue` (macOS) or `epoll` (Linux) loop with 2 ms frame coalescing instead of synchronizing a separate PTY/render thread with a 10k-line history ring. On heavy non-CJK `unicode` streams where Gritty falls back to `utf8proc` and FreeType glyph loads, Alacritty edges ahead.
+A quick caveat on why the gap is so large, especially on partial scroll regions: Gritty carries zero scrollback history (delegated to `tmux`), rotates a `uint16_t` row index table instead of moving cells during `DECSTBM` scrolls, scans ASCII with portable xsimd, and runs a single-threaded `kqueue` (macOS) or `epoll` (Linux) loop with 2 ms frame coalescing instead of synchronizing a separate PTY/render thread with a 10k-line history ring. Even on heavy non-CJK `unicode` streams, where Gritty falls back to `utf8proc` and FreeType glyph loads, the tighter single-threaded loop and bounded PTY read batching keep it ahead in this run.
 
 ## Development
 

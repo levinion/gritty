@@ -136,7 +136,13 @@ pixman_image_t* CocoaLayerSurface::get_back_buffer() {
 }
 
 pixman_image_t* CocoaLayerSurface::get_back_buffer_for_frame(bool full_redraw) {
-    auto* buffer = buffers_.get_back_buffer(full_redraw);
+    return get_back_buffer_for_frame(full_redraw, nullptr);
+}
+
+pixman_image_t* CocoaLayerSurface::get_back_buffer_for_frame(
+    bool full_redraw, const util::PixmanRegion* overwrite_region
+) {
+    auto* buffer = buffers_.get_back_buffer(full_redraw, overwrite_region);
     if (buffer) cancel_frame_retry_timer();
     else if (frame_ready_cb_) request_frame();
     return buffer;

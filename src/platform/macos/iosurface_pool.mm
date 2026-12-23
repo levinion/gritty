@@ -166,7 +166,10 @@ bool IOSurfaceFramePool::valid() const noexcept {
 }
 const util::PixmanImage& IOSurfaceFramePool::image() const noexcept { return impl_->current->pixels; }
 
-pixman_image_t* IOSurfaceFramePool::get_back_buffer(bool skip_baseline_copy) {
+pixman_image_t* IOSurfaceFramePool::get_back_buffer(
+    bool skip_baseline_copy,
+    const util::PixmanRegion* overwrite_region
+) {
     auto& p = *impl_;
     p.prune();
     if (p.drawing && valid()) return p.current->pixels.get();
@@ -192,8 +195,18 @@ pixman_image_t* IOSurfaceFramePool::get_back_buffer(bool skip_baseline_copy) {
             ++p.blocked;
             return nullptr;
         }
+        util::PixmanRegion filtered;
+        const pixman_region32_t* repair_region = next->stale.get();
+        if (overwrite_region != nullptr && !overwrite_region->empty()) {
+            pixman_region32_subtract(
+                filtered.get(),
+                const_cast<pixman_region32_t*>(next->stale.get()),
+                const_cast<pixman_region32_t*>(overwrite_region->get()));
+            repair_region = filtered.get();
+        }
         int count = 0;
-        const auto* boxes = pixman_region32_rectangles(next->stale.get(), &count);
+        const auto* boxes = pixman_region32_rectangles(
+            const_cast<pixman_region32_t*>(repair_region), &count);
         for (int i = 0; i < count; ++i) {
             const auto& box = boxes[i];
             if (box.y2 <= box.y1 || box.x2 <= box.x1) continue;

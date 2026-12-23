@@ -22,7 +22,12 @@ public:
     IOSurfaceFramePool& operator=(const IOSurfaceFramePool&) = delete;
 
     void resize(int width, int height);
-    pixman_image_t* get_back_buffer(bool skip_baseline_copy = false); // nullptr = no usable surface for this geometry.
+    // `overwrite_region` is in surface pixels; covered baseline pixels need
+    // not be copied from the displayed frame because this frame repaints them.
+    pixman_image_t* get_back_buffer(
+        bool skip_baseline_copy = false,
+        const util::PixmanRegion* overwrite_region = nullptr
+    ); // nullptr = no usable surface for this geometry.
     IOSurfaceRef prepare_present();   // Unlocks CPU access; advances the IOSurface seed.
     void did_present(const util::PixmanRegion* damage = nullptr); // nullptr = full damage.
     void detach_displayed();          // Call after clearing the layer contents.

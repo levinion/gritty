@@ -280,3 +280,41 @@ TEST_CASE("Non-aligned full-width damage repair copies every row and skip_baseli
     REQUIRE(skipped != nullptr);
     CHECK(pool.copied_bytes() == before_skip);
 }
+
+TEST_CASE("Overwrite region skips baseline copies for repainted rectangles") {
+    IOSurfaceFramePool pool;
+    pool.resize(16, 4);
+    auto* a = pool.get_back_buffer();
+    REQUIRE(a != nullptr);
+    const int stride_px = pixman_image_get_stride(a) / 4;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 16; ++x)
+            pixman_image_get_data(a)[static_cast<size_t>(y) * stride_px + x] = 0xff111111u;
+    auto first_surface = pool.prepare_present();
+    REQUIRE(first_surface != nullptr);
+    pool.did_present();
+
+    auto* b = pool.get_back_buffer();
+    REQUIRE(b != nullptr);
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 16; ++x)
+            pixman_image_get_data(b)[static_cast<size_t>(y) * stride_px + x] = 0xff222222u;
+    gritty::util::PixmanRegion damage(0, 0, 16, 4);
+    auto second_surface = pool.prepare_present();
+    REQUIRE(second_surface != nullptr);
+    pool.did_present(&damage);
+    Pin hold(second_surface); // keep b pinned so a is reused
+
+    const size_t before = pool.copied_bytes();
+    gritty::util::PixmanRegion overwrite(0, 0, 16, 2);
+    auto* reused = pool.get_back_buffer(false, &overwrite);
+    REQUIRE(reused == a);
+    // Rows 0 and 1 are overwritten by the renderer; only rows 2 and 3 need the
+    // displayed baseline copied. Full-width bands include the IOSurface row
+    // padding between the two copied rows.
+    CHECK(pool.copied_bytes() - before == static_cast<size_t>(stride_px) * 4 + 16 * 4);
+    for (int y = 0; y < 2; ++y)
+        CHECK(pixman_image_get_data(reused)[static_cast<size_t>(y) * stride_px] == 0xff111111u);
+    for (int y = 2; y < 4; ++y)
+        CHECK(pixman_image_get_data(reused)[static_cast<size_t>(y) * stride_px] == 0xff222222u);
+}
