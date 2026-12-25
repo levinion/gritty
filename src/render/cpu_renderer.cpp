@@ -219,33 +219,6 @@ bool blend_a8_opaque_over_solid_bg(
     return true;
 }
 
-bool blend_a8_opaque_over(
-    pixman_image_t* target,
-    uint32_t fg_argb,
-    pixman_image_t* mask,
-    int dst_x,
-    int dst_y,
-    int width,
-    int height,
-    int clip_x0,
-    int clip_y0,
-    int clip_x1,
-    int clip_y1
-) noexcept {
-    if (!target || !mask || (fg_argb >> 24) != 0xff) return false;
-    if (pixman_image_get_format(target) != PIXMAN_a8r8g8b8 ||
-        pixman_image_get_format(mask) != PIXMAN_a8) {
-        return false;
-    }
-    const TargetView view = make_target_view(target);
-    const auto* mask_data = reinterpret_cast<const uint8_t*>(pixman_image_get_data(mask));
-    if (!view.valid || !mask_data || width <= 0 || height <= 0) return true;
-    return blend_a8_opaque_over_view(
-        view, fg_argb, mask_data, pixman_image_get_stride(mask),
-        pixman_image_get_width(mask), pixman_image_get_height(mask),
-        dst_x, dst_y, width, height, clip_x0, clip_y0, clip_x1, clip_y1);
-}
-
 namespace {
 uint32_t next_atlas_generation() noexcept {
     static std::atomic<uint32_t> generation{1};
@@ -323,20 +296,15 @@ void composite_clipped_glyph(
     pixman_region32_fini(&clip);
 }
 
-struct OverlayGlyph {
-    char32_t cp{0};
-    int width{0};
-    int col_offset{0};
-    bool selected{false};
-};
+} // namespace
 
-int decode_overlay_glyphs(
+int CpuRenderer::decode_overlay_glyphs(
     std::string_view utf8,
     int max_cols,
     size_t sel_start,
     size_t sel_end,
     std::vector<OverlayGlyph>& out,
-    int* caret_rel_col = nullptr
+    int* caret_rel_col
 ) {
     out.clear();
     out.reserve(utf8.size());
@@ -366,7 +334,83 @@ int decode_overlay_glyphs(
     if (caret_rel_col) *caret_rel_col = caret_col;
     return total_cols;
 }
-} // namespace
+
+CpuRenderer::OverlayBar CpuRenderer::overlay_bar_rect(
+    int row, int start_col, int total_cols,
+    int cell_w, int cell_h, pixman_image_t* target
+) noexcept {
+    const int target_w = pixman_image_get_width(target);
+    const int target_h = pixman_image_get_height(target);
+    const int x = start_col * cell_w;
+    const int y = row * cell_h;
+    return {
+        x, y,
+        std::min(total_cols * cell_w, std::max(0, target_w - x)),
+        std::min(cell_h, std::max(0, target_h - y)),
+    };
+}
+
+void CpuRenderer::draw_overlay_bar(
+    const std::vector<OverlayGlyph>& glyphs,
+    int start_col,
+    const OverlayBar& bar,
+    int cell_w,
+    const FontMetrics& metrics,
+    uint32_t bg_argb,
+    uint32_t fg_argb,
+    bool border,
+    pixman_image_t* target,
+    const TargetView& view
+) {
+    const pixman_color_t bg_pcol = to_pixman_color(bg_argb);
+    const pixman_color_t fg_pcol = to_pixman_color(fg_argb);
+    const pixman_rectangle16_t bar_rect{
+        static_cast<int16_t>(bar.x), static_cast<int16_t>(bar.y),
+        static_cast<uint16_t>(bar.w), static_cast<uint16_t>(bar.h)
+    };
+    pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &bg_pcol, 1, &bar_rect);
+
+    if (border && bar.w >= 2 && bar.h >= 2) {
+        const pixman_rectangle16_t borders[4] = {
+            {static_cast<int16_t>(bar.x), static_cast<int16_t>(bar.y),
+             static_cast<uint16_t>(bar.w), 1},
+            {static_cast<int16_t>(bar.x), static_cast<int16_t>(bar.y + bar.h - 1),
+             static_cast<uint16_t>(bar.w), 1},
+            {static_cast<int16_t>(bar.x), static_cast<int16_t>(bar.y),
+             1, static_cast<uint16_t>(bar.h)},
+            {static_cast<int16_t>(bar.x + bar.w - 1), static_cast<int16_t>(bar.y),
+             1, static_cast<uint16_t>(bar.h)},
+        };
+        pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &fg_pcol, 4, borders);
+    }
+
+    for (const auto& g : glyphs) {
+        if (!g.selected) continue;
+        const int gx0 = (start_col + g.col_offset) * cell_w;
+        if (gx0 >= bar.x + bar.w) continue;
+        const pixman_rectangle16_t sel_rect{
+            static_cast<int16_t>(gx0), static_cast<int16_t>(bar.y),
+            static_cast<uint16_t>(std::min(g.width * cell_w, bar.x + bar.w - gx0)),
+            static_cast<uint16_t>(bar.h)
+        };
+        pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &fg_pcol, 1, &sel_rect);
+    }
+
+    for (const auto& g : glyphs) {
+        if (g.cp == ' ') continue;
+        const CachedGlyph* glyph = font_engine_.get_glyph(g.cp, false, false);
+        if (!glyph || !glyph->mask.valid() || glyph->width <= 0 || glyph->height <= 0) continue;
+        const uint32_t glyph_argb = g.selected ? bg_argb : fg_argb;
+        const int gx = (start_col + g.col_offset) * cell_w + glyph->bearing_x;
+        const int gy = bar.y + metrics.ascent - glyph->bearing_y;
+        if (!blend_glyph_direct(view, glyph_argb, *glyph, gx, gy,
+                bar.x, bar.y, bar.w, bar.h)) {
+            pixman_image_t* solid = get_solid_fill(glyph_argb);
+            if (solid) composite_clipped_glyph(target, solid, *glyph,
+                gx, gy, bar.x, bar.y, bar.w, bar.h);
+        }
+    }
+}
 
 CpuRenderer::CpuRenderer(FontEngine& font_engine, RenderConfig config)
     : font_engine_(font_engine), config_(config), atlas_generation_(next_atlas_generation()) {}
@@ -2033,65 +2077,31 @@ void CpuRenderer::render_preedit(
 
     const int row = std::clamp(engine.cursor_row(), 0, rows - 1);
     const int start_col = std::clamp(engine.cursor_col(), 0, std::max(0, cols - total_cols));
-    const int target_w = pixman_image_get_width(target);
-    const int target_h = pixman_image_get_height(target);
-    const int bar_x = start_col * cell_w;
-    const int bar_y = row * cell_h;
-    const int bar_w = std::min(total_cols * cell_w, std::max(0, target_w - bar_x));
-    const int bar_h = std::min(cell_h, std::max(0, target_h - bar_y));
-    if (bar_w <= 0 || bar_h <= 0) return;
+    const OverlayBar bar = overlay_bar_rect(row, start_col, total_cols, cell_w, cell_h, target);
+    if (bar.w <= 0 || bar.h <= 0) return;
 
     const uint32_t bg_argb = config_.default_bg | 0xff000000u;
     const uint32_t fg_argb = config_.default_fg | 0xff000000u;
-    const pixman_color_t bg_pcol = to_pixman_color(bg_argb);
+    draw_overlay_bar(glyphs, start_col, bar, cell_w, metrics,
+        bg_argb, fg_argb, false, target, view);
+
     const pixman_color_t fg_pcol = to_pixman_color(fg_argb);
-
-    const pixman_rectangle16_t bar_rect{
-        static_cast<int16_t>(bar_x), static_cast<int16_t>(bar_y),
-        static_cast<uint16_t>(bar_w), static_cast<uint16_t>(bar_h)
-    };
-    pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &bg_pcol, 1, &bar_rect);
-
-    for (const auto& g : glyphs) {
-        const int gx0 = (start_col + g.col_offset) * cell_w;
-        const int gw = g.width * cell_w;
-        if (g.selected && gx0 < target_w) {
-            const pixman_rectangle16_t sel_rect{
-                static_cast<int16_t>(gx0), static_cast<int16_t>(bar_y),
-                static_cast<uint16_t>(std::min(gw, target_w - gx0)), static_cast<uint16_t>(bar_h)
-            };
-            pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &fg_pcol, 1, &sel_rect);
-        }
-        const CachedGlyph* glyph = font_engine_.get_glyph(g.cp, false, false);
-        if (glyph && glyph->mask.valid() && glyph->width > 0 && glyph->height > 0) {
-            const uint32_t glyph_argb = g.selected ? bg_argb : fg_argb;
-            const int gx = gx0 + glyph->bearing_x;
-            const int gy = bar_y + metrics.ascent - glyph->bearing_y;
-            if (!blend_glyph_direct(view, glyph_argb, *glyph, gx, gy,
-                    bar_x, bar_y, bar_w, bar_h)) {
-                pixman_image_t* solid = get_solid_fill(glyph_argb);
-                if (solid) composite_clipped_glyph(target, solid, *glyph,
-                    gx, gy, bar_x, bar_y, bar_w, bar_h);
-            }
-        }
-    }
-
     const int under_h = std::max(1, metrics.underline_thickness);
-    const int under_y = std::min(bar_y + bar_h - under_h, bar_y + metrics.ascent + metrics.underline_pos);
+    const int under_y = std::min(bar.y + bar.h - under_h, bar.y + metrics.ascent + metrics.underline_pos);
     const pixman_rectangle16_t under_rect{
-        static_cast<int16_t>(bar_x), static_cast<int16_t>(std::max(bar_y, under_y)),
-        static_cast<uint16_t>(bar_w), static_cast<uint16_t>(under_h)
+        static_cast<int16_t>(bar.x), static_cast<int16_t>(std::max(bar.y, under_y)),
+        static_cast<uint16_t>(bar.w), static_cast<uint16_t>(under_h)
     };
     pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &fg_pcol, 1, &under_rect);
 
-    if (preedit_sel_start_ == preedit_sel_end_ && bar_w >= 2) {
+    if (preedit_sel_start_ == preedit_sel_end_ && bar.w >= 2) {
         const int caret_w = std::max(2, cell_w / 5);
-        const int max_caret_x = bar_x + bar_w - caret_w;
-        const int caret_x = std::clamp((start_col + caret_rel_col) * cell_w, bar_x, std::max(bar_x, max_caret_x));
+        const int max_caret_x = bar.x + bar.w - caret_w;
+        const int caret_x = std::clamp((start_col + caret_rel_col) * cell_w, bar.x, std::max(bar.x, max_caret_x));
         const pixman_color_t caret_pcol = to_pixman_color(config_.cursor_color | 0xff000000u);
         const pixman_rectangle16_t caret_rect{
-            static_cast<int16_t>(caret_x), static_cast<int16_t>(bar_y),
-            static_cast<uint16_t>(std::min(caret_w, bar_w)), static_cast<uint16_t>(bar_h)
+            static_cast<int16_t>(caret_x), static_cast<int16_t>(bar.y),
+            static_cast<uint16_t>(std::min(caret_w, bar.w)), static_cast<uint16_t>(bar.h)
         };
         pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &caret_pcol, 1, &caret_rect);
     }
@@ -2099,7 +2109,7 @@ void CpuRenderer::render_preedit(
     previous_preedit_row_ = row;
     previous_preedit_start_col_ = start_col;
     previous_preedit_end_col_ = start_col + total_cols - 1;
-    if (damage_out) damage_out->union_rect(bar_x, bar_y, bar_w, bar_h);
+    if (damage_out) damage_out->union_rect(bar.x, bar.y, bar.w, bar.h);
 }
 
 void CpuRenderer::set_status_banner(std::string_view utf8) {
@@ -2133,59 +2143,18 @@ void CpuRenderer::render_status_banner(
 
     const int row = rows - 1;
     const int start_col = std::max(0, (cols - total_cols) / 2);
-    const int target_w = pixman_image_get_width(target);
-    const int target_h = pixman_image_get_height(target);
-    const int bar_x = start_col * cell_w;
-    const int bar_y = row * cell_h;
-    const int bar_w = std::min(total_cols * cell_w, std::max(0, target_w - bar_x));
-    const int bar_h = std::min(cell_h, std::max(0, target_h - bar_y));
-    if (bar_w <= 0 || bar_h <= 0) return;
+    const OverlayBar bar = overlay_bar_rect(row, start_col, total_cols, cell_w, cell_h, target);
+    if (bar.w <= 0 || bar.h <= 0) return;
 
     const uint32_t bg_argb = config_.default_fg | 0xff000000u;
     const uint32_t fg_argb = config_.default_bg | 0xff000000u;
-    const pixman_color_t bg_pcol = to_pixman_color(bg_argb);
-    const pixman_color_t fg_pcol = to_pixman_color(fg_argb);
-
-    const pixman_rectangle16_t bar_rect{
-        static_cast<int16_t>(bar_x), static_cast<int16_t>(bar_y),
-        static_cast<uint16_t>(bar_w), static_cast<uint16_t>(bar_h)
-    };
-    pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &bg_pcol, 1, &bar_rect);
-
-    if (bar_w >= 2 && bar_h >= 2) {
-        const pixman_rectangle16_t borders[4] = {
-            {static_cast<int16_t>(bar_x), static_cast<int16_t>(bar_y),
-             static_cast<uint16_t>(bar_w), 1},
-            {static_cast<int16_t>(bar_x), static_cast<int16_t>(bar_y + bar_h - 1),
-             static_cast<uint16_t>(bar_w), 1},
-            {static_cast<int16_t>(bar_x), static_cast<int16_t>(bar_y),
-             1, static_cast<uint16_t>(bar_h)},
-            {static_cast<int16_t>(bar_x + bar_w - 1), static_cast<int16_t>(bar_y),
-             1, static_cast<uint16_t>(bar_h)},
-        };
-        pixman_image_fill_rectangles(PIXMAN_OP_SRC, target, &fg_pcol, 4, borders);
-    }
-
-    for (const auto& g : glyphs) {
-        if (g.cp == ' ') continue;
-        const CachedGlyph* glyph = font_engine_.get_glyph(g.cp, false, false);
-        if (glyph && glyph->mask.valid() && glyph->width > 0 && glyph->height > 0) {
-            const int gx0 = (start_col + g.col_offset) * cell_w;
-            const int gx = gx0 + glyph->bearing_x;
-            const int gy = bar_y + metrics.ascent - glyph->bearing_y;
-            if (!blend_glyph_direct(view, fg_argb, *glyph, gx, gy,
-                    bar_x, bar_y, bar_w, bar_h)) {
-                pixman_image_t* solid = get_solid_fill(fg_argb);
-                if (solid) composite_clipped_glyph(target, solid, *glyph,
-                    gx, gy, bar_x, bar_y, bar_w, bar_h);
-            }
-        }
-    }
+    draw_overlay_bar(glyphs, start_col, bar, cell_w, metrics,
+        bg_argb, fg_argb, true, target, view);
 
     previous_banner_row_ = row;
     previous_banner_start_col_ = start_col;
     previous_banner_end_col_ = start_col + total_cols - 1;
-    if (damage_out) damage_out->union_rect(bar_x, bar_y, bar_w, bar_h);
+    if (damage_out) damage_out->union_rect(bar.x, bar.y, bar.w, bar.h);
 }
 
 void CpuRenderer::render_cursor(

@@ -18,6 +18,39 @@ using namespace gritty::render;
 
 namespace {
 
+// Bit-exact pixman composite reference/precondition check used by blend tests.
+bool blend_a8_opaque_over(
+    pixman_image_t* target,
+    uint32_t fg_argb,
+    pixman_image_t* mask,
+    int dst_x,
+    int dst_y,
+    int width,
+    int height,
+    int clip_x0,
+    int clip_y0,
+    int clip_x1,
+    int clip_y1
+) noexcept {
+    if (!target || !mask || (fg_argb >> 24) != 0xff) return false;
+    if (pixman_image_get_format(target) != PIXMAN_a8r8g8b8 ||
+        pixman_image_get_format(mask) != PIXMAN_a8) {
+        return false;
+    }
+    auto* data = static_cast<uint32_t*>(pixman_image_get_data(target));
+    const int target_w = pixman_image_get_width(target);
+    const int target_h = pixman_image_get_height(target);
+    const int stride_px = pixman_image_get_stride(target) / 4;
+    const bool valid = data != nullptr && target_w > 0 && target_h > 0 && stride_px > 0;
+    const auto* mask_data = reinterpret_cast<const uint8_t*>(pixman_image_get_data(mask));
+    if (!valid || !mask_data || width <= 0 || height <= 0) return true;
+    const TargetView view{data, target_w, target_h, stride_px, true};
+    return blend_a8_opaque_over_view(
+        view, fg_argb, mask_data, pixman_image_get_stride(mask),
+        pixman_image_get_width(mask), pixman_image_get_height(mask),
+        dst_x, dst_y, width, height, clip_x0, clip_y0, clip_x1, clip_y1);
+}
+
 bool grid_row_dirty(const gritty::core::TerminalEngine& engine, int y) {
     return engine.grid().row(y).dirty;
 }

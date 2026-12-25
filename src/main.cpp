@@ -92,6 +92,7 @@ struct PreparedWindowConfig {
     std::string shell_cmd;
     std::vector<std::string> shell_args;
     std::string resolved_cwd;
+    bool hold{false};
 };
 
 std::expected<PreparedWindowConfig, std::string> prepare_window_config(
@@ -155,6 +156,7 @@ std::expected<PreparedWindowConfig, std::string> prepare_window_config(
     }
 
     out.cfg = std::move(cfg);
+    out.hold = req.hold;
     return out;
 }
 
@@ -196,7 +198,11 @@ public:
     std::expected<void, std::string> open_window(const platform::LaunchRequest& req) {
         auto prepared = prepare_window_config(req, home_dir_);
         if (!prepared) return std::unexpected(prepared.error());
-        const auto& cfg = prepared->cfg;
+        return open_prepared_window(std::move(*prepared));
+    }
+
+    std::expected<void, std::string> open_prepared_window(PreparedWindowConfig prepared) {
+        const auto& cfg = prepared.cfg;
 
         auto match = font_discovery_.find_font(platform::FontPattern{.family = cfg->font.family});
         std::string resolved_family = cfg->font.family;
@@ -243,14 +249,14 @@ public:
             .font_path = resolved_font_path,
             .font_postscript_name = resolved_postscript,
             .font_size = cfg->font.size,
-            .cols = static_cast<int>(prepared->cols),
-            .rows = static_cast<int>(prepared->rows),
-            .initial_width_pt = prepared->cols == 0 ? 800 : 0,
-            .initial_height_pt = prepared->rows == 0 ? 600 : 0,
-            .shell = prepared->shell_cmd,
+            .cols = static_cast<int>(prepared.cols),
+            .rows = static_cast<int>(prepared.rows),
+            .initial_width_pt = prepared.cols == 0 ? 800 : 0,
+            .initial_height_pt = prepared.rows == 0 ? 600 : 0,
+            .shell = prepared.shell_cmd,
             .term = cfg->main.term,
-            .cwd = prepared->resolved_cwd,
-            .args = prepared->shell_args,
+            .cwd = prepared.resolved_cwd,
+            .args = prepared.shell_args,
             .env = cfg->main.env,
             .font_dpi = cfg->font.dpi,
             .padding_x = cfg->window.padding.x,
@@ -263,7 +269,7 @@ public:
             },
             .palette = cfg->colors.palette,
             .osc52 = cfg->main.osc52,
-            .hold_on_exit = req.hold,
+            .hold_on_exit = prepared.hold,
         };
 
 #if defined(PLATFORM_MACOS)
@@ -580,7 +586,8 @@ int main(int argc, char* argv[]) {
         .command_args = cli.command_args,
     };
 
-    if (auto validated = prepare_window_config(initial_req, home_dir); !validated) {
+    auto validated = prepare_window_config(initial_req, home_dir);
+    if (!validated) {
         std::cerr << validated.error() << "\n";
         return 1;
     }
@@ -640,7 +647,7 @@ int main(int argc, char* argv[]) {
             });
     }
 
-    if (auto launched = controller.open_window(initial_req); !launched) {
+    if (auto launched = controller.open_prepared_window(std::move(*validated)); !launched) {
         std::cerr << launched.error() << "\n";
         return 1;
     }

@@ -28,23 +28,6 @@ struct RenderConfig {
     bool render_cursor{true};
 };
 
-// Bit-exact replacement for pixman_image_composite32(PIXMAN_OP_OVER, solid,
-// a8_mask, a8r8g8b8_target) when the solid foreground is opaque. Returns false
-// when the arguments do not satisfy those preconditions.
-[[nodiscard]] bool blend_a8_opaque_over(
-    pixman_image_t* target,
-    uint32_t fg_argb,
-    pixman_image_t* mask,
-    int dst_x,
-    int dst_y,
-    int width,
-    int height,
-    int clip_x0,
-    int clip_y0,
-    int clip_x1,
-    int clip_y1
-) noexcept;
-
 // Direct A8 blend using a cached raw mask view (already inside the cell).
 [[nodiscard]] bool blend_a8_opaque_over_view(
     const TargetView& view,
@@ -244,6 +227,40 @@ private:
         const core::TerminalEngine& engine,
         int cell_w,
         int cell_h,
+        pixman_image_t* target,
+        const TargetView& view
+    );
+
+    struct OverlayGlyph {
+        char32_t cp{0};
+        int width{0};
+        int col_offset{0};
+        bool selected{false};
+    };
+    struct OverlayBar {
+        int x{0}, y{0}, w{0}, h{0};
+    };
+    [[nodiscard]] static int decode_overlay_glyphs(
+        std::string_view utf8,
+        int max_cols,
+        size_t sel_start,
+        size_t sel_end,
+        std::vector<OverlayGlyph>& out,
+        int* caret_rel_col = nullptr
+    );
+    [[nodiscard]] static OverlayBar overlay_bar_rect(
+        int row, int start_col, int total_cols,
+        int cell_w, int cell_h, pixman_image_t* target
+    ) noexcept;
+    void draw_overlay_bar(
+        const std::vector<OverlayGlyph>& glyphs,
+        int start_col,
+        const OverlayBar& bar,
+        int cell_w,
+        const FontMetrics& metrics,
+        uint32_t bg_argb,
+        uint32_t fg_argb,
+        bool border,
         pixman_image_t* target,
         const TargetView& view
     );

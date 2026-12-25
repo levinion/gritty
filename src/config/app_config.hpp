@@ -36,6 +36,14 @@ enum class QuitConfirmation : uint8_t {
     std::string_view value
 ) noexcept;
 
+[[nodiscard]] std::optional<core::CursorShape> parse_cursor_shape(
+    std::string_view value
+) noexcept;
+
+[[nodiscard]] std::optional<render::AntialiasMode> parse_antialias_mode(
+    std::string_view value
+) noexcept;
+
 struct MainConfig {
     std::string shell;
     std::vector<std::string> shell_args;
@@ -69,9 +77,7 @@ struct CursorConfig {
 struct ColorsConfig {
     uint32_t foreground{0xffdddddd};
     uint32_t background{0xff111111};
-    uint32_t cursor{0xffffffff};
     std::array<uint32_t, 256> palette{core::kDefaultPalette};
-    bool palette_customized{false};
     double alpha{1.0}; // Default background only; text/explicit SGR backgrounds stay opaque.
     [[nodiscard]] uint32_t background_argb() const noexcept;
 };

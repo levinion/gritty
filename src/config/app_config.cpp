@@ -1,5 +1,6 @@
 #include "config/app_config.hpp"
 
+#include "config/limits.hpp"
 #include "config/parse_helpers.hpp"
 #include "config/toml_loader.hpp"
 
@@ -71,6 +72,23 @@ std::optional<QuitConfirmation> parse_quit_confirmation(std::string_view value) 
     return std::nullopt;
 }
 
+std::optional<core::CursorShape> parse_cursor_shape(std::string_view value) noexcept {
+    const auto text = detail::trim_ascii(value);
+    if (equals_ignore_case(text, "block")) return core::CursorShape::Block;
+    if (equals_ignore_case(text, "beam")) return core::CursorShape::Beam;
+    if (equals_ignore_case(text, "underline")) return core::CursorShape::Underline;
+    return std::nullopt;
+}
+
+std::optional<render::AntialiasMode> parse_antialias_mode(std::string_view value) noexcept {
+    const auto text = detail::trim_ascii(value);
+    if (equals_ignore_case(text, "grayscale")) return render::AntialiasMode::Grayscale;
+    if (equals_ignore_case(text, "subpixel") || equals_ignore_case(text, "lcd"))
+        return render::AntialiasMode::SubpixelLcd;
+    if (equals_ignore_case(text, "none")) return render::AntialiasMode::None;
+    return std::nullopt;
+}
+
 void MainConfig::set_env(std::string_view key, std::string_view value) {
     if (key.empty()) return;
     const std::string entry = std::string(key) + "=" + std::string(value);
@@ -138,9 +156,7 @@ std::expected<void, std::string> AppConfig::apply_override(
         return {};
     }
     if (lowered == "general.working_directory") {
-        std::string wd_lower;
-        lower_into(wd_lower, value);
-        main.working_directory = (wd_lower == "none") ? std::string{} : value;
+        main.working_directory = equals_ignore_case(value, "none") ? std::string{} : value;
         return {};
     }
     if (lowered.starts_with("env.") && key.size() > 4) {
@@ -174,7 +190,8 @@ std::expected<void, std::string> AppConfig::apply_override(
     std::string mode;
 
     if (lowered == "font.size") {
-        if (!parse_double(value, real) || real < 1.0 || real > 200.0) return invalid(key, value);
+        if (!parse_double(value, real) || real < kMinFontSize || real > kMaxFontSize)
+            return invalid(key, value);
         font.size = real;
         return {};
     }
@@ -186,20 +203,16 @@ std::expected<void, std::string> AppConfig::apply_override(
         return {};
     }
     if (lowered == "font.antialias") {
-        lower_into(mode, value);
-        if (mode == "grayscale") font.antialias = render::AntialiasMode::Grayscale;
-        else if (mode == "subpixel" || mode == "lcd") font.antialias = render::AntialiasMode::SubpixelLcd;
-        else if (mode == "none") font.antialias = render::AntialiasMode::None;
-        else return invalid(key, value);
+        const auto antialias = parse_antialias_mode(value);
+        if (!antialias) return invalid(key, value);
+        font.antialias = *antialias;
         return {};
     }
 
     if (lowered == "cursor.style" || lowered == "cursor.style.shape") {
-        lower_into(mode, value);
-        if (mode == "block") cursor.style = core::CursorShape::Block;
-        else if (mode == "beam") cursor.style = core::CursorShape::Beam;
-        else if (mode == "underline") cursor.style = core::CursorShape::Underline;
-        else return invalid(key, value);
+        const auto shape = parse_cursor_shape(value);
+        if (!shape) return invalid(key, value);
+        cursor.style = *shape;
         return {};
     }
     if (lowered == "cursor.blink") {
@@ -214,7 +227,8 @@ std::expected<void, std::string> AppConfig::apply_override(
         else return invalid(key, value);
         return {};
     }
-    if (lowered == "cursor.color") {
+    if (lowered == "cursor.color" || lowered == "colors.cursor" ||
+        lowered == "colors.cursor.cursor") {
         const auto color = TomlLoader::parse_color(value);
         if (!color) return invalid(key, value);
         cursor.color = *color;
@@ -227,18 +241,13 @@ std::expected<void, std::string> AppConfig::apply_override(
         return {};
     }
     if (lowered == "colors.foreground" || lowered == "colors.primary.foreground" ||
-        lowered == "colors.background" || lowered == "colors.primary.background" ||
-        lowered == "colors.cursor" || lowered == "colors.cursor.cursor") {
+        lowered == "colors.background" || lowered == "colors.primary.background") {
         const auto color = TomlLoader::parse_color(value);
         if (!color) return invalid(key, value);
         if (lowered == "colors.foreground" || lowered == "colors.primary.foreground")
             colors.foreground = *color;
-        else if (lowered == "colors.background" || lowered == "colors.primary.background")
+        else
             colors.background = *color;
-        else {
-            colors.cursor = *color;
-            cursor.color = *color;
-        }
         return {};
     }
     if (lowered.starts_with("colors.normal.") || lowered.starts_with("colors.bright.")) {
@@ -257,7 +266,6 @@ std::expected<void, std::string> AppConfig::apply_override(
         const auto color = TomlLoader::parse_color(value);
         if (!color) return invalid(key, value);
         colors.palette[static_cast<size_t>(bright ? index + 8 : index)] = *color & 0x00ffffff;
-        colors.palette_customized = true;
         return {};
     }
     if (lowered.starts_with("colors.regular") || lowered.starts_with("colors.bright")) {
@@ -272,7 +280,6 @@ std::expected<void, std::string> AppConfig::apply_override(
         const auto color = TomlLoader::parse_color(value);
         if (!color) return invalid(key, value);
         colors.palette[static_cast<size_t>(regular ? index : index + 8)] = *color & 0x00ffffff;
-        colors.palette_customized = true;
         return {};
     }
 
@@ -297,8 +304,8 @@ std::expected<void, std::string> AppConfig::apply_override(
         return invalid(key, value);
     }
     if (lowered == "window.position.x" || lowered == "window.position.y") {
-        if (!parse_integer(value, integer) || integer < -32768 || integer > 32768)
-            return invalid(key, value);
+        if (!parse_integer(value, integer) || integer < -kMaxPositionCoordinate ||
+            integer > kMaxPositionCoordinate) return invalid(key, value);
         if (!window.position) window.position = platform::WindowPosition{};
         if (lowered == "window.position.x") window.position->x = static_cast<int>(integer);
         else window.position->y = static_cast<int>(integer);
@@ -313,7 +320,7 @@ std::expected<void, std::string> AppConfig::apply_override(
     if (lowered == "window.padding" || lowered == "window.padding.x" ||
         lowered == "window.padding.y") {
         int64_t amount = 0;
-        if (!parse_integer(value, amount) || amount < 0 || amount > 512)
+        if (!parse_integer(value, amount) || amount < 0 || amount > kMaxPadding)
             return invalid(key, value);
         if (lowered == "window.padding" || lowered == "window.padding.x")
             window.padding.x = static_cast<int>(amount);
@@ -323,7 +330,7 @@ std::expected<void, std::string> AppConfig::apply_override(
     }
 
     if (lowered == "window.dimensions.columns" || lowered == "window.dimensions.lines") {
-        if (!parse_integer(value, integer) || integer < 0 || integer > 1000)
+        if (!parse_integer(value, integer) || integer < 0 || integer > kMaxGeometry)
             return invalid(key, value);
         if (lowered == "window.dimensions.columns") {
             window.columns = static_cast<size_t>(integer);

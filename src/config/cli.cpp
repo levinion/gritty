@@ -1,5 +1,6 @@
 #include "config/cli.hpp"
 
+#include "config/limits.hpp"
 #include "config/parse_helpers.hpp"
 #include "util/version.hpp"
 
@@ -11,10 +12,6 @@
 namespace gritty::config {
 
 namespace {
-
-constexpr int kMaxGeometry = 1000;
-constexpr double kMinFontSize = 1.0;
-constexpr double kMaxFontSize = 200.0;
 
 struct Argument {
     std::string_view name;

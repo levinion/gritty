@@ -244,7 +244,6 @@ TEST_CASE("Window padding parses scalar, table and override forms") {
 TEST_CASE("colors.cursor sets cursor.color unless cursor.color is explicit, and validation catches errors") {
     auto res = TomlLoader::load_from_string("[colors]\ncursor = '#112233'\n");
     REQUIRE(res.has_value());
-    CHECK((*res)->colors.cursor == 0xFF112233);
     CHECK((*res)->cursor.color == 0xFF112233);
 
     res = TomlLoader::load_from_string("[cursor]\ncolor = '#445566'\n[colors]\ncursor = '#112233'\n");
@@ -353,7 +352,6 @@ TEST_CASE("TomlLoader and overrides support Alacritty TOML schema") {
     CHECK(cfg->cursor.blink == true);
     CHECK(cfg->colors.foreground == 0xffc0caf5);
     CHECK(cfg->colors.background == 0xff1a1b26);
-    CHECK(cfg->colors.cursor == 0xffff9e64);
     CHECK(cfg->cursor.color == 0xffff9e64);
     CHECK(cfg->colors.palette[0] == 0x0015161e);
     CHECK(cfg->colors.palette[1] == 0x00f7768e);

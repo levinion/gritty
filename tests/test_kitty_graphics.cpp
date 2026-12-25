@@ -2,6 +2,7 @@
 #include "core/kitty_graphics.hpp"
 #include "core/vt_parser.hpp"
 #include "core/terminal_session.hpp"
+#include "util/base64.hpp"
 #include <png.h>
 #include <cstdlib>
 #include <filesystem>
@@ -12,16 +13,8 @@
 using namespace gritty::core;
 namespace {
 std::string base64_encode(std::string_view in) {
-    static constexpr const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    uint32_t acc = 0;
-    int bits = 0;
-    for (unsigned char c : in) {
-        acc = (acc << 8) | c;
-        bits += 8;
-        while (bits >= 6) { bits -= 6; out.push_back(table[(acc >> bits) & 63]); }
-    }
-    if (bits) out.push_back(table[(acc << (6 - bits)) & 63]);
+    std::string out = gritty::util::encode_base64(in);
+    while (!out.empty() && out.back() == '=') out.pop_back();
     return out;
 }
 

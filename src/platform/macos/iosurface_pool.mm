@@ -3,6 +3,7 @@
 // macos/shm.c. Copyright (c) 2019 Daniel Eklöf. MIT license:
 // third-party/foot-LICENSE.txt. Rendering remains entirely on the CPU.
 #include "platform/macos/iosurface_pool.hpp"
+#include "util/pixman_ops.hpp"
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOSurface/IOSurface.h>
 #include <algorithm>
@@ -192,46 +193,8 @@ pixman_image_t* IOSurfaceFramePool::get_back_buffer(
             ++p.blocked;
             return nullptr;
         }
-        util::PixmanRegion filtered;
-        const pixman_region32_t* repair_region = next->stale.get();
-        if (overwrite_region != nullptr && !overwrite_region->empty()) {
-            pixman_region32_subtract(
-                filtered.get(),
-                const_cast<pixman_region32_t*>(next->stale.get()),
-                const_cast<pixman_region32_t*>(overwrite_region->get()));
-            repair_region = filtered.get();
-        }
-        int count = 0;
-        const auto* boxes = pixman_region32_rectangles(
-            const_cast<pixman_region32_t*>(repair_region), &count);
-        for (int i = 0; i < count; ++i) {
-            const auto& box = boxes[i];
-            if (box.y2 <= box.y1 || box.x2 <= box.x1) continue;
-            if (box.x1 == 0 && box.x2 == p.width &&
-                next->pixels.stride() == p.displayed->pixels.stride()) {
-                // Full-width rectangles have no inter-row padding to preserve:
-                // copy the whole band in one call (stride * (rows - 1) + row_bytes).
-                const size_t stride = static_cast<size_t>(next->pixels.stride());
-                const size_t row_bytes = static_cast<size_t>(box.x2 - box.x1) * 4;
-                const size_t rows = static_cast<size_t>(box.y2 - box.y1);
-                const size_t span_bytes = (rows - 1) * stride + row_bytes;
-                const size_t offset = static_cast<size_t>(box.y1) * stride;
-                auto* dst = reinterpret_cast<uint8_t*>(next->pixels.data()) + offset;
-                const auto* src = reinterpret_cast<const uint8_t*>(p.displayed->pixels.data()) + offset;
-                std::memcpy(dst, src, span_bytes);
-                p.copied += span_bytes;
-                continue;
-            }
-            const size_t bytes = static_cast<size_t>(box.x2 - box.x1) * 4;
-            for (int y = box.y1; y < box.y2; ++y) {
-                auto* dst = reinterpret_cast<uint8_t*>(next->pixels.data()) +
-                    static_cast<size_t>(y) * next->pixels.stride() + box.x1 * 4;
-                const auto* src = reinterpret_cast<const uint8_t*>(p.displayed->pixels.data()) +
-                    static_cast<size_t>(y) * p.displayed->pixels.stride() + box.x1 * 4;
-                std::memcpy(dst, src, bytes);
-                p.copied += bytes;
-            }
-        }
+        p.copied += util::repair_pixels_from(
+            next->pixels, p.displayed->pixels, next->stale, overwrite_region);
         if (need_read_lock) IOSurfaceUnlock(displayed_surface, kIOSurfaceLockReadOnly, nullptr);
     }
     next->stale.clear();
@@ -264,18 +227,7 @@ void IOSurfaceFramePool::did_present(const util::PixmanRegion* damage) {
     p.current->serial = ++p.serial;
     for (const auto& frame : p.frames) {
         if (frame == p.current || !frame->matches(p.width, p.height)) continue;
-        if (!damage || !pixman_region32_union(frame->stale.get(), frame->stale.get(),
-                const_cast<pixman_region32_t*>(damage->get()))) {
-            frame->stale.clear();
-            frame->stale.union_rect(0, 0, p.width, p.height);
-        }
-        // Clip caller damage and bound region complexity/storage under long
-        // backpressure. Falling back to a full copy never drops baseline ink.
-        if (!pixman_region32_intersect_rect(frame->stale.get(), frame->stale.get(), 0, 0, p.width, p.height) ||
-            pixman_region32_n_rects(frame->stale.get()) > 64) {
-            frame->stale.clear();
-            frame->stale.union_rect(0, 0, p.width, p.height);
-        }
+        util::add_stale_damage(frame->stale, damage, p.width, p.height);
     }
     p.prune();
 }

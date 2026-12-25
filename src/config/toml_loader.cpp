@@ -1,5 +1,6 @@
 #include "config/toml_loader.hpp"
 
+#include "config/limits.hpp"
 #include "config/parse_helpers.hpp"
 #include "config/tomlc17.h"
 
@@ -112,7 +113,6 @@ void apply_ansi_group(AppConfig& cfg, toml_datum_t table, size_t base_idx) {
         if (const auto value = as_string(find_key(table, names[i]))) {
             if (auto color = TomlLoader::parse_color(*value)) {
                 cfg.colors.palette[base_idx + i] = *color & 0x00ffffff;
-                cfg.colors.palette_customized = true;
             }
         }
     }
@@ -136,20 +136,16 @@ void apply_colors(AppConfig& cfg, toml_datum_t table, bool cursor_color_explicit
         }
     }
 
-    const toml_datum_t cursor_key = find_key(table, "cursor");
-    if (const auto value = as_string(cursor_key)) {
-        if (auto color = TomlLoader::parse_color(*value)) {
-            cfg.colors.cursor = *color;
+    const auto apply_cursor_color = [&](toml_datum_t datum) {
+        const auto value = as_string(datum);
+        if (!value) return;
+        if (const auto color = TomlLoader::parse_color(*value)) {
             if (!cursor_color_explicit) cfg.cursor.color = *color;
         }
-    } else if (cursor_key.type == TOML_TABLE) {
-        if (const auto value = as_string(find_key(cursor_key, "cursor"))) {
-            if (auto color = TomlLoader::parse_color(*value)) {
-                cfg.colors.cursor = *color;
-                if (!cursor_color_explicit) cfg.cursor.color = *color;
-            }
-        }
-    }
+    };
+    const toml_datum_t cursor_key = find_key(table, "cursor");
+    if (cursor_key.type == TOML_TABLE) apply_cursor_color(find_key(cursor_key, "cursor"));
+    else apply_cursor_color(cursor_key);
 
     for (int i = 0; i < 8; ++i) {
         const std::string regular = "regular" + std::to_string(i);
@@ -157,13 +153,11 @@ void apply_colors(AppConfig& cfg, toml_datum_t table, bool cursor_color_explicit
         if (const auto value = as_string(find_key(table, regular))) {
             if (auto color = TomlLoader::parse_color(*value)) {
                 cfg.colors.palette[static_cast<size_t>(i)] = *color & 0x00ffffff;
-                cfg.colors.palette_customized = true;
             }
         }
         if (const auto value = as_string(find_key(table, bright))) {
             if (auto color = TomlLoader::parse_color(*value)) {
                 cfg.colors.palette[static_cast<size_t>(i + 8)] = *color & 0x00ffffff;
-                cfg.colors.palette_customized = true;
             }
         }
     }
@@ -202,7 +196,7 @@ void apply_padding(AppConfig& cfg, toml_datum_t table, ValidationErrors& errors)
     } else {
         valid = false;
     }
-    if (x < 0 || x > 512 || y < 0 || y > 512) valid = false;
+    if (x < 0 || x > kMaxPadding || y < 0 || y > kMaxPadding) valid = false;
     if (!valid) {
         errors.set("window.padding must be an integer between 0 and 512");
         return;
@@ -316,7 +310,8 @@ void apply_section(AppConfig& cfg, std::string_view section, toml_datum_t table,
         const toml_datum_t size_datum = find_key(table, "size");
         if (size_datum.type != TOML_UNKNOWN) {
             double size = 0;
-            if (!as_number(size_datum, size) || !std::isfinite(size) || size < 1.0 || size > 200.0)
+            if (!as_number(size_datum, size) || !std::isfinite(size) ||
+                size < kMinFontSize || size > kMaxFontSize)
                 errors.set("font.size must be a finite number between 1 and 200");
             else cfg.font.size = size;
         }
@@ -330,15 +325,10 @@ void apply_section(AppConfig& cfg, std::string_view section, toml_datum_t table,
         }
         const toml_datum_t aa_datum = find_key(table, "antialias");
         if (aa_datum.type != TOML_UNKNOWN) {
-            if (const auto value = as_string(aa_datum)) {
-                const std::string mode = lower_ascii(*value);
-                if (mode == "grayscale") cfg.font.antialias = render::AntialiasMode::Grayscale;
-                else if (mode == "subpixel" || mode == "lcd") cfg.font.antialias = render::AntialiasMode::SubpixelLcd;
-                else if (mode == "none") cfg.font.antialias = render::AntialiasMode::None;
-                else errors.set("font.antialias must be grayscale, subpixel, lcd, or none");
-            } else {
-                errors.set("font.antialias must be grayscale, subpixel, lcd, or none");
-            }
+            const auto value = as_string(aa_datum);
+            const auto mode = value ? parse_antialias_mode(*value) : std::nullopt;
+            if (!mode) errors.set("font.antialias must be grayscale, subpixel, lcd, or none");
+            else cfg.font.antialias = *mode;
         }
         return;
     }
@@ -346,10 +336,8 @@ void apply_section(AppConfig& cfg, std::string_view section, toml_datum_t table,
         const toml_datum_t style_datum = find_key(table, "style");
         if (style_datum.type != TOML_UNKNOWN) {
             auto apply_shape = [&](std::string_view sv) {
-                const std::string shape = lower_ascii(sv);
-                if (shape == "block") cfg.cursor.style = core::CursorShape::Block;
-                else if (shape == "beam") cfg.cursor.style = core::CursorShape::Beam;
-                else if (shape == "underline") cfg.cursor.style = core::CursorShape::Underline;
+                const auto shape = parse_cursor_shape(sv);
+                if (shape) cfg.cursor.style = *shape;
                 else errors.set("cursor.style must be block, beam, or underline");
             };
             if (const auto value = as_string(style_datum)) {
@@ -439,13 +427,13 @@ void apply_section(AppConfig& cfg, std::string_view section, toml_datum_t table,
                 const toml_datum_t lines_d = find_key(dims, "lines");
                 if (cols_d.type != TOML_UNKNOWN) {
                     int64_t cols = 0;
-                    if (!as_integer(cols_d, cols) || cols < 0 || cols > 1000)
+                    if (!as_integer(cols_d, cols) || cols < 0 || cols > kMaxGeometry)
                         errors.set("window.dimensions.columns must be an integer between 0 and 1000");
                     else cfg.window.columns = static_cast<size_t>(cols);
                 }
                 if (lines_d.type != TOML_UNKNOWN) {
                     int64_t lines = 0;
-                    if (!as_integer(lines_d, lines) || lines < 0 || lines > 1000)
+                    if (!as_integer(lines_d, lines) || lines < 0 || lines > kMaxGeometry)
                         errors.set("window.dimensions.lines must be an integer between 0 and 1000");
                     else cfg.window.lines = static_cast<size_t>(lines);
                 }
@@ -464,7 +452,8 @@ void apply_section(AppConfig& cfg, std::string_view section, toml_datum_t table,
                 bool valid = !(x_d.type == TOML_UNKNOWN && y_d.type == TOML_UNKNOWN);
                 if (x_d.type != TOML_UNKNOWN && !as_integer(x_d, px)) valid = false;
                 if (y_d.type != TOML_UNKNOWN && !as_integer(y_d, py)) valid = false;
-                if (px < -32768 || px > 32768 || py < -32768 || py > 32768) valid = false;
+                if (px < -kMaxPositionCoordinate || px > kMaxPositionCoordinate ||
+                    py < -kMaxPositionCoordinate || py > kMaxPositionCoordinate) valid = false;
                 if (!valid) {
                     errors.set("window.position must be 'None' or a table { x = int, y = int }");
                 } else {
