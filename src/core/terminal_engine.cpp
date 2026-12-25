@@ -33,15 +33,6 @@ TerminalEngine::TerminalEngine(int cols, int rows)
     for (auto& stack : kitty_keyboard_stacks_) stack.reserve(64);
 }
 
-uint16_t TerminalEngine::current_extra_idx() const {
-    if (current_underline_color_.is_default() && current_hyperlink_id_ == 0) return 0;
-    return active_grid_->intern_cell_extra(CellExtra{
-        .combining_idx = 0,
-        .underline_color = current_underline_color_,
-        .hyperlink_id = current_hyperlink_id_,
-    });
-}
-
 void TerminalEngine::configure_palette(const std::array<uint32_t, 256>& colors) noexcept {
     configured_palette_ = colors;
     for (auto& color : configured_palette_) color &= 0xffffff;

@@ -314,7 +314,14 @@ public:
 private:
     void init_tabs();
     void clear_hyperlink_references(uint16_t id) noexcept;
-    [[nodiscard]] uint16_t current_extra_idx() const;
+    [[nodiscard]] inline uint16_t current_extra_idx() const {
+        if (current_underline_color_.is_default() && current_hyperlink_id_ == 0) return 0;
+        return active_grid_->intern_cell_extra(CellExtra{
+            .combining_idx = 0,
+            .underline_color = current_underline_color_,
+            .hyperlink_id = current_hyperlink_id_,
+        });
+    }
     void reset_grapheme_state() noexcept {
         if (last_grapheme_valid_) {
             last_grapheme_valid_ = false;
