@@ -4,7 +4,7 @@
 
 #ifndef GRITTY_VERSION
 // Standalone builds outside Meson still get a usable XTVERSION reply.
-#define GRITTY_VERSION "2026.12.24"
+#define GRITTY_VERSION "2026.12.25"
 #endif
 
 namespace gritty::util {

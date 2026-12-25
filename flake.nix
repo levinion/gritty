@@ -121,7 +121,7 @@ EOF
         in {
         default = (stdenvFor pkgs).mkDerivation {
           pname = "gritty";
-          version = "2026.12.24";
+          version = "2026.12.25";
           src = ./.;
           MACOSX_DEPLOYMENT_TARGET = darwinDeploymentTarget;
           mesonFlags = [
