@@ -33,11 +33,13 @@ TerminalEngine::TerminalEngine(int cols, int rows)
     for (auto& stack : kitty_keyboard_stacks_) stack.reserve(64);
 }
 
-void TerminalEngine::configure_initial_colors(uint32_t foreground, uint32_t background,
-                                              uint32_t cursor_color) noexcept {
-    configured_fg_ = foreground;
-    configured_bg_ = background;
-    configured_cursor_ = cursor_color;
+uint16_t TerminalEngine::current_extra_idx() const {
+    if (current_underline_color_.is_default() && current_hyperlink_id_ == 0) return 0;
+    return active_grid_->intern_cell_extra(CellExtra{
+        .combining_idx = 0,
+        .underline_color = current_underline_color_,
+        .hyperlink_id = current_hyperlink_id_,
+    });
 }
 
 void TerminalEngine::configure_palette(const std::array<uint32_t, 256>& colors) noexcept {
@@ -373,15 +375,7 @@ void TerminalEngine::print_ascii_char(uint8_t ch) {
     Cell c = template_cell_;
     c.codepoint = static_cast<char32_t>(ch);
     c.attrs.width = 1;
-    if (current_underline_color_.is_default() && current_hyperlink_id_ == 0) {
-        c.extra_idx = 0;
-    } else {
-        c.extra_idx = active_grid_->intern_cell_extra(CellExtra{
-            .combining_idx = 0,
-            .underline_color = current_underline_color_,
-            .hyperlink_id = current_hyperlink_id_,
-        });
-    }
+    c.extra_idx = current_extra_idx();
     if (col >= r.valid_cols) {
         r.materialize_up_to(col);
         r.cells[col] = c;
@@ -451,13 +445,7 @@ void TerminalEngine::print_ascii_run(std::string_view ascii) {
         base.bg = current_bg_;
         base.attrs = current_attrs_;
         base.attrs.width = 1;
-        base.extra_idx = (current_underline_color_.is_default() && current_hyperlink_id_ == 0)
-            ? 0
-            : active_grid_->intern_cell_extra(CellExtra{
-                .combining_idx = 0,
-                .underline_color = current_underline_color_,
-                .hyperlink_id = current_hyperlink_id_,
-            });
+        base.extra_idx = current_extra_idx();
         auto* cells = row.cells.data();
         if (start >= old_valid) {
             for (size_t i = 0; i < chunk; ++i) {
@@ -586,13 +574,7 @@ void TerminalEngine::print_wide_run(std::span<const char32_t> cps) {
         return;
     }
 
-    const uint16_t extra_idx = (current_underline_color_.is_default() && current_hyperlink_id_ == 0)
-        ? 0
-        : active_grid_->intern_cell_extra(CellExtra{
-            .combining_idx = 0,
-            .underline_color = current_underline_color_,
-            .hyperlink_id = current_hyperlink_id_,
-        });
+    const uint16_t extra_idx = current_extra_idx();
 
     CellAttributes leader_attrs = current_attrs_;
     leader_attrs.width = 2;
@@ -808,12 +790,11 @@ void TerminalEngine::erase_in_display(int mode) {
     // partial clears (ED 0/1) leave placements intact for split-pane TUIs.
     if (mode == 2) {
         kitty_graphics_.clear_placements_for_screen(is_alt_screen_);
-        const bool had = std::any_of(images_.begin(), images_.end(),
-            [this](const PlacedImage& image) { return image.alt_screen == is_alt_screen_; });
-        if (had) active_grid_->mark_all_dirty();
-        images_.erase(std::remove_if(images_.begin(), images_.end(),
-            [this](const PlacedImage& image) { return image.alt_screen == is_alt_screen_; }),
-            images_.end());
+        if (std::erase_if(images_, [this](const PlacedImage& image) {
+                return image.alt_screen == is_alt_screen_;
+            }) != 0) {
+            active_grid_->mark_all_dirty();
+        }
     }
 }
 
@@ -908,35 +889,36 @@ void TerminalEngine::clear_images() noexcept {
 
 void TerminalEngine::remove_image_by_uid(uint64_t uid) noexcept {
     if (uid == 0) return;
-    const bool found = std::any_of(images_.begin(), images_.end(),
-        [uid](const PlacedImage& image) { return image.uid == uid; });
-    if (found) active_grid_->mark_all_dirty();
-    std::erase_if(images_, [uid](const PlacedImage& image) { return image.uid == uid; });
+    if (std::erase_if(images_, [uid](const PlacedImage& image) {
+            return image.uid == uid;
+        }) != 0) {
+        active_grid_->mark_all_dirty();
+    }
 }
 
 void TerminalEngine::remove_images_by_id(uint32_t image_id) noexcept {
-    const bool found = std::any_of(images_.begin(), images_.end(),
-        [image_id](const PlacedImage& image) { return image.image_id == image_id; });
-    if (found) active_grid_->mark_all_dirty();
-    std::erase_if(images_, [image_id](const PlacedImage& image) { return image.image_id == image_id; });
+    if (std::erase_if(images_, [image_id](const PlacedImage& image) {
+            return image.image_id == image_id;
+        }) != 0) {
+        active_grid_->mark_all_dirty();
+    }
 }
 
 void TerminalEngine::remove_images_by_placement(uint32_t placement_id) noexcept {
     if (placement_id == 0) return;
-    const bool found = std::any_of(images_.begin(), images_.end(),
-        [placement_id](const PlacedImage& image) { return image.placement_id == placement_id; });
-    if (found) active_grid_->mark_all_dirty();
-    std::erase_if(images_, [placement_id](const PlacedImage& image) { return image.placement_id == placement_id; });
+    if (std::erase_if(images_, [placement_id](const PlacedImage& image) {
+            return image.placement_id == placement_id;
+        }) != 0) {
+        active_grid_->mark_all_dirty();
+    }
 }
 
 void TerminalEngine::remove_images_by_placement(uint32_t image_id, uint32_t placement_id) noexcept {
-    const bool found = std::any_of(images_.begin(), images_.end(), [&](const PlacedImage& image) {
-        return image.image_id == image_id && image.placement_id == placement_id;
-    });
-    if (found) active_grid_->mark_all_dirty();
-    std::erase_if(images_, [&](const PlacedImage& image) {
-        return image.image_id == image_id && image.placement_id == placement_id;
-    });
+    if (std::erase_if(images_, [image_id, placement_id](const PlacedImage& image) {
+            return image.image_id == image_id && image.placement_id == placement_id;
+        }) != 0) {
+        active_grid_->mark_all_dirty();
+    }
 }
 
 void TerminalEngine::replace_image_bitmap(uint32_t image_id, pixman_image_t* image) {

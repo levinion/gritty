@@ -118,8 +118,6 @@ public:
     // extra attribute combination, so it is not noexcept like set_cell().
     void set_cell_with_extra(int x, int y, const Cell& c, const CellExtra& extra);
     void clear_hyperlink_from_extras(uint16_t hyperlink_id) noexcept;
-    [[nodiscard]] size_t cell_extra_count() const noexcept { return cell_extras_.size(); }
-    [[nodiscard]] size_t cell_extra_storage_bytes() const noexcept { return cell_extras_.storage_bytes(); }
 
     // Scroll region manipulation
     void scroll_up(int top, int bottom, int count, const Cell& empty_cell = Cell{});

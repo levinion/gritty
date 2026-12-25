@@ -230,7 +230,6 @@ public:
     [[nodiscard]] Color current_bg() const noexcept { return current_bg_; }
     [[nodiscard]] Color current_underline_color() const noexcept { return current_underline_color_; }
     [[nodiscard]] CellAttributes current_attrs() const noexcept { return current_attrs_; }
-    [[nodiscard]] const Cell& template_cell() const noexcept { return template_cell_; }
 
     // Modes
     [[nodiscard]] bool auto_wrap() const noexcept { return auto_wrap_; }
@@ -242,7 +241,6 @@ public:
     // DECSET 1004: report window focus as CSI I / CSI O (tmux focus-events).
     [[nodiscard]] bool focus_events() const noexcept { return focus_events_; }
     void set_focus_events(bool enable) noexcept { focus_events_ = enable; }
-    [[nodiscard]] bool insert_mode() const noexcept { return insert_mode_; }
     void set_insert_mode(bool enable) noexcept { insert_mode_ = enable; }
     [[nodiscard]] bool cursor_key_mode() const noexcept { return cursor_key_mode_; }
     void set_cursor_key_mode(bool enable) noexcept { cursor_key_mode_ = enable; }
@@ -298,12 +296,6 @@ public:
     void reset_palette_color(uint8_t index) noexcept;
     void configure_palette(const std::array<uint32_t, 256>& colors) noexcept;
     void reset_palette() noexcept;
-    // Immutable initial colour snapshot used by OSC resets and RIS.
-    void configure_initial_colors(uint32_t foreground, uint32_t background,
-                                  uint32_t cursor_color) noexcept;
-    [[nodiscard]] uint32_t configured_foreground() const noexcept { return configured_fg_; }
-    [[nodiscard]] uint32_t configured_background() const noexcept { return configured_bg_; }
-    [[nodiscard]] uint32_t configured_cursor_color() const noexcept { return configured_cursor_; }
 
     // Window title & OSC properties
     [[nodiscard]] std::string_view window_title() const noexcept { return window_title_; }
@@ -321,8 +313,8 @@ public:
 
 private:
     void init_tabs();
-    void scroll_if_needed();
     void clear_hyperlink_references(uint16_t id) noexcept;
+    [[nodiscard]] uint16_t current_extra_idx() const;
     void reset_grapheme_state() noexcept {
         if (last_grapheme_valid_) {
             last_grapheme_valid_ = false;
@@ -397,9 +389,6 @@ private:
     std::vector<bool> tabs_;
     std::array<uint32_t, 256> palette_;
     std::array<uint32_t, 256> configured_palette_{kDefaultPalette};
-    uint32_t configured_fg_{0xffdddddd};
-    uint32_t configured_bg_{0xff111111};
-    uint32_t configured_cursor_{0xffffffff};
 
     std::string window_title_;
     std::string cwd_;

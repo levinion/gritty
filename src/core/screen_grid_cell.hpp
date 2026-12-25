@@ -72,11 +72,6 @@ struct Cell {
     CellAttributes attrs{};
     uint16_t extra_idx{0};
 
-    [[nodiscard]] constexpr bool is_empty() const noexcept {
-        return (codepoint == ' ' || codepoint == 0) && extra_idx == 0 &&
-               attrs.underline_style == 0 && !attrs.strikethrough && bg.is_default();
-    }
-
     constexpr bool operator==(const Cell&) const noexcept = default;
 };
 

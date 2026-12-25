@@ -101,7 +101,6 @@ public:
     using DeleteHandler = std::function<void(uint32_t image_id)>;
     using PlacementDeleteHandler = std::function<void(const KittyPlacement&)>;
     using ImageUpdateHandler = std::function<void(uint32_t image_id, pixman_image_t* image)>;
-    using ClearImagesHandler = std::function<void()>;
     using VirtualPlacementChangeHandler = std::function<void()>;
     void set_placement_handler(PlacementHandler handler) { placement_handler_ = std::move(handler); }
     void set_delete_handler(DeleteHandler handler) { delete_handler_ = std::move(handler); }
@@ -109,7 +108,6 @@ public:
     // Called after a successful store, including same-id replacement, so the
     // terminal can refresh direct PlacedImage bitmap references.
     void set_image_update_handler(ImageUpdateHandler handler) { image_update_handler_ = std::move(handler); }
-    void set_clear_images_handler(ClearImagesHandler handler) { clear_images_handler_ = std::move(handler); }
     void set_virtual_placement_change_handler(VirtualPlacementChangeHandler handler) {
         virtual_placement_change_handler_ = std::move(handler);
     }
@@ -198,7 +196,6 @@ private:
     DeleteHandler delete_handler_;
     PlacementDeleteHandler placement_delete_handler_;
     ImageUpdateHandler image_update_handler_;
-    ClearImagesHandler clear_images_handler_;
     VirtualPlacementChangeHandler virtual_placement_change_handler_;
     std::unordered_map<uint32_t, KittyImage> images_;
     std::list<uint32_t> image_lru_;

@@ -57,10 +57,6 @@ public:
     bool request_frame() override;
     [[nodiscard]] bool supports_frame_pacing() const noexcept override { return true; }
     [[nodiscard]] bool frame_in_flight() const noexcept override { return frame_in_flight_; }
-    // Commit CATransaction and let the run loop flush; explicit flush adds a sync round trip.
-    void set_present_flush(bool enabled) noexcept { present_flush_ = enabled; }
-    [[nodiscard]] bool present_flush() const noexcept { return present_flush_; }
-
     [[nodiscard]] int pixel_width() const noexcept override { return pixel_width_; }
     [[nodiscard]] int pixel_height() const noexcept override { return pixel_height_; }
     [[nodiscard]] double scale() const noexcept override { return scale_; }
@@ -82,13 +78,6 @@ public:
         return mouse_reporting_cb_ && mouse_reporting_cb_();
     }
     [[nodiscard]] bool is_transparent() const noexcept { return transparent_; }
-    [[nodiscard]] size_t buffer_allocation_count() const noexcept { return buffers_.allocation_count(); }
-    [[nodiscard]] size_t buffer_live_bytes() const noexcept { return buffers_.live_bytes(); }
-    [[nodiscard]] size_t buffer_peak_bytes() const noexcept { return buffers_.peak_bytes(); }
-    [[nodiscard]] size_t buffer_live_frames() const noexcept { return buffers_.live_frames(); }
-    [[nodiscard]] size_t buffer_blocked_acquisitions() const noexcept { return buffers_.blocked_acquisitions(); }
-    [[nodiscard]] size_t buffer_copied_bytes() const noexcept { return buffers_.copied_bytes(); }
-    [[nodiscard]] size_t presented_frame_count() const noexcept { return presented_frames_; }
 
     using KeyCallback = std::function<void(const input::KeyEvent&)>;
     using MouseCallback = std::function<void(const input::MouseEvent&)>;
@@ -109,15 +98,10 @@ public:
     void set_activity_callback(std::function<void()> cb) { activity_cb_ = std::move(cb); }
     void set_zoom_callback(std::function<void(ZoomAction)> cb) { zoom_cb_ = std::move(cb); }
     void set_cursor_rect_provider(CursorRectProvider cb) override { cursor_rect_cb_ = std::move(cb); }
-    void set_bracketed_paste_provider(BracketedPasteProvider cb) override { bracketed_paste_cb_ = std::move(cb); }
     void set_mouse_reporting_provider(MouseReportingProvider cb) override {
         mouse_reporting_cb_ = std::move(cb);
     }
 
-    // Called by GrittyView's NSTextInputClient implementation.
-    [[nodiscard]] bool input_wants_bracketed_paste() const noexcept {
-        return bracketed_paste_cb_ && bracketed_paste_cb_();
-    }
     [[nodiscard]] CursorRect cursor_rect() const noexcept {
         return cursor_rect_cb_ ? cursor_rect_cb_() : CursorRect{};
     }
@@ -159,7 +143,6 @@ private:
     double scale_{2.0};
 
     IOSurfaceFramePool buffers_;
-    size_t presented_frames_{0};
     bool transparent_{false};
     WindowDecorations decorations_{WindowDecorations::Full};
     std::optional<WindowPosition> initial_position_;
@@ -176,7 +159,6 @@ private:
     bool resize_pending_{false};
     bool frame_requested_{false};
     bool frame_in_flight_{false};
-    bool present_flush_{false}; // CoreAnimation commits at runloop end; no vsync round trip.
     bool occluded_{false};
     int pending_width_{0}, pending_height_{0};
     double pending_scale_{1.0};
@@ -195,7 +177,6 @@ private:
     std::function<void()> activity_cb_;
     std::function<void(ZoomAction)> zoom_cb_;
     CursorRectProvider cursor_rect_cb_;
-    BracketedPasteProvider bracketed_paste_cb_;
     MouseReportingProvider mouse_reporting_cb_;
 };
 

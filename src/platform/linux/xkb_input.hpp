@@ -110,7 +110,6 @@ public:
 
     [[nodiscard]] input::Modifiers modifiers() const noexcept;
     [[nodiscard]] ScrollAccumulator& scroll() noexcept { return scroll_; }
-    [[nodiscard]] bool has_keymap() const noexcept { return translator_ != nullptr; }
 
 private:
     [[nodiscard]] uintptr_t owner() const noexcept {

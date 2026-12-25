@@ -39,7 +39,6 @@ constexpr size_t kMaxBufferBytes = 0x7fffffffull;
 
 struct Statistics {
     std::atomic_size_t bytes{0};
-    std::atomic_size_t peak{0};
     std::atomic_size_t frames{0};
 };
 
@@ -67,13 +66,8 @@ struct Storage {
             std::shared_ptr<ReleaseHook> hook, bool is_opaque)
         : data(pixels), bytes(length), statistics(std::move(stats)),
           release_hook(std::move(hook)), opaque(is_opaque) {
-        const size_t live =
-            statistics->bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        statistics->bytes.fetch_add(bytes, std::memory_order_relaxed);
         statistics->frames.fetch_add(1, std::memory_order_relaxed);
-        size_t peak = statistics->peak.load(std::memory_order_relaxed);
-        while (live > peak &&
-               !statistics->peak.compare_exchange_weak(
-                   peak, live, std::memory_order_relaxed, std::memory_order_relaxed)) {}
     }
 
     Storage(const Storage&) = delete;
@@ -523,10 +517,6 @@ size_t ShmBufferPool::allocation_count() const noexcept { return impl_->allocati
 
 size_t ShmBufferPool::live_bytes() const noexcept {
     return impl_->statistics->bytes.load(std::memory_order_relaxed);
-}
-
-size_t ShmBufferPool::peak_bytes() const noexcept {
-    return impl_->statistics->peak.load(std::memory_order_relaxed);
 }
 
 size_t ShmBufferPool::live_frames() const noexcept {

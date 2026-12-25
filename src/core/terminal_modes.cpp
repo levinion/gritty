@@ -47,8 +47,6 @@ void TerminalEngine::apply_fast_scroll_skip(int new_col, bool new_wrap_next) noe
     Cell blank;
     blank.bg = current_bg_;
     active_grid_->clear_rows(margin_top_, margin_bottom_, blank);
-    for (int y = margin_top_; y <= margin_bottom_; ++y)
-        active_grid_->row(y).mark_all_dirty(cols_);
     cursor_.col = std::clamp(new_col, 0, cols_ - 1);
     cursor_.row = margin_bottom_;
     wrap_next_ = new_wrap_next;

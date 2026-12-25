@@ -51,9 +51,6 @@ TerminalSession::TerminalSession(
 void TerminalSession::init_session() {
     current_font_size_ = config_.font_size;
     engine_.configure_palette(config_.palette);
-    engine_.configure_initial_colors(config_.render_config.default_fg,
-                                     config_.render_config.default_bg,
-                                     config_.render_config.cursor_color);
     parser_.set_sync_handler([this](bool enabled) {
         if (enabled) {
             if (loop_) loop_->set_scoped_timer(
@@ -210,7 +207,6 @@ TerminalSession::~TerminalSession() {
         surface_->set_frame_ready_callback({});
         surface_->set_focus_callback({});
         surface_->set_cursor_rect_provider({});
-        surface_->set_bracketed_paste_provider({});
         surface_->set_mouse_reporting_provider({});
     }
     if (loop_ && pty_.master_fd() >= 0) {
@@ -302,7 +298,6 @@ bool TerminalSession::start() {
                 metrics.cell_height / s,
             };
         });
-        surface_->set_bracketed_paste_provider([this] { return engine_.bracketed_paste(); });
         surface_->set_mouse_reporting_provider([this] {
             return engine_.mouse_tracking() != MouseTrackingMode::None;
         });
@@ -453,26 +448,19 @@ void TerminalSession::handle_pty_read() {
             if (surface_->frame_in_flight()) {
                 // Keep parsing; the frame clock will render the accumulated state.
                 render_frame(false);
-            } else if (!hit_budget && total_read <= 512) {
-                const auto now = std::chrono::steady_clock::now();
-                if (now - last_immediate_commit_ >= std::chrono::milliseconds(2)) {
-                    // Idle keystroke/cursor reply: bypass the coalescing timer.
-                    if (coalesce_pending_) {
-                        loop_->cancel_scoped_timer(owner, platform::IEventLoop::TimerId::FrameCoalesce);
-                        coalesce_pending_ = false;
-                    }
-                    render_pending_frame();
-                    last_immediate_commit_ = now;
-                } else if (!coalesce_pending_) {
-                    // A burst of tiny writes must not submit one surface per
-                    // packet; use a 2 ms coalescing window.
-                    coalesce_pending_ = true;
-                    loop_->set_scoped_timer(owner, platform::IEventLoop::TimerId::FrameCoalesce, 2, [this] {
-                        coalesce_pending_ = false;
-                        render_frame(false);
-                    });
+            } else if (!hit_budget && total_read <= 512 &&
+                       std::chrono::steady_clock::now() - last_immediate_commit_ >=
+                           std::chrono::milliseconds(2)) {
+                // Idle keystroke/cursor reply: bypass the coalescing timer.
+                if (coalesce_pending_) {
+                    loop_->cancel_scoped_timer(owner, platform::IEventLoop::TimerId::FrameCoalesce);
+                    coalesce_pending_ = false;
                 }
+                render_pending_frame();
+                last_immediate_commit_ = std::chrono::steady_clock::now();
             } else if (!coalesce_pending_) {
+                // A burst of tiny writes must not submit one surface per
+                // packet; use a 2 ms coalescing window.
                 coalesce_pending_ = true;
                 loop_->set_scoped_timer(owner, platform::IEventLoop::TimerId::FrameCoalesce, 2, [this] {
                     coalesce_pending_ = false;
@@ -543,8 +531,7 @@ void TerminalSession::handle_mouse_event(const input::MouseEvent& ev) {
         if (link_id != 0) {
             const auto url = engine_.get_hyperlink_url(link_id);
             if (!url.empty()) {
-                if (url_open_handler_) url_open_handler_(url);
-                else if (surface_) surface_->open_url(url);
+                if (surface_) surface_->open_url(url);
                 return;
             }
         }
@@ -691,27 +678,33 @@ void TerminalSession::render_pending_frame() {
     const bool uses_overwrite_region = surface_->uses_overwrite_region();
     util::PixmanRegion overwrite_region;
     pixman_image_t* scroll_source = nullptr;
+    const auto& pending_scrolls = grid.pending_scrolls();
     if (uses_overwrite_region && !full_redraw && grid.cols() > 0 && grid.rows() > 0) {
-        for (int y = 0; y < grid.rows(); ++y) {
-            const auto& row = grid.row(y);
-            if (row.dirty && row.damage_start == 0 && row.damage_end >= grid.cols() - 1) {
-                overwrite_region.union_rect(
-                    padding_x_px_, padding_y_px_ + y * metrics.cell_height,
-                    static_cast<unsigned>(grid_w),
-                    static_cast<unsigned>(metrics.cell_height));
-            }
-        }
         if (padding_x_px_ == 0 && padding_y_px_ == 0 &&
             surface_->pixel_width() == grid_w && surface_->pixel_height() == grid_h &&
-            grid.pending_scrolls().size() == 1) {
+            pending_scrolls.size() == 1) {
             pixman_image_t* displayed = surface_->displayed_buffer();
-            const auto& op = grid.pending_scrolls().front();
+            const auto& op = pending_scrolls.front();
             if (renderer_.can_direct_scroll(engine_, op, displayed, grid_w, grid_h)) {
                 overwrite_region.union_rect(
                     0, op.top * metrics.cell_height,
                     static_cast<unsigned>(grid_w),
                     static_cast<unsigned>(op.region_rows() * metrics.cell_height));
                 scroll_source = displayed;
+            }
+        }
+        // In-place scrolls memmove() rows of this same back buffer, so their
+        // baseline must stay intact. Only skip baseline copies for direct
+        // scrolling (which reads the displayed buffer) or frames without scrolls.
+        if (pending_scrolls.empty() || scroll_source != nullptr) {
+            for (int y = 0; y < grid.rows(); ++y) {
+                const auto& row = grid.row(y);
+                if (row.dirty && row.damage_start == 0 && row.damage_end >= grid.cols() - 1) {
+                    overwrite_region.union_rect(
+                        padding_x_px_, padding_y_px_ + y * metrics.cell_height,
+                        static_cast<unsigned>(grid_w),
+                        static_cast<unsigned>(metrics.cell_height));
+                }
             }
         }
     }
@@ -793,7 +786,6 @@ void TerminalSession::render_pending_frame() {
         }
     }
     surface_->present(damage_region_);
-    if (present_observer_) present_observer_();
 }
 
 void TerminalSession::run() {

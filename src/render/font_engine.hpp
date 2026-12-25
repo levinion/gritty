@@ -139,7 +139,6 @@ public:
 
     [[nodiscard]] const FontMetrics& metrics() const noexcept { return metrics_; }
     [[nodiscard]] AntialiasMode antialias_mode() const noexcept { return antialias_mode_; }
-    void set_antialias_mode(AntialiasMode mode) noexcept { antialias_mode_ = mode; clear_cache(); }
     [[nodiscard]] AntialiasMode effective_antialias_mode() const noexcept {
         return antialias_mode_ == AntialiasMode::SubpixelLcd && !subpixel_allowed_
             ? AntialiasMode::Grayscale : antialias_mode_;
@@ -166,7 +165,6 @@ public:
     // per cluster text and style; cleared with the glyph cache.
     const ShapedCluster* shape_cluster(std::span<const char32_t> cluster, bool bold, bool italic);
     [[nodiscard]] GlyphCacheStats cache_stats() const noexcept;
-    [[nodiscard]] GlyphCacheLimits cache_limits() const noexcept { return cache_limits_; }
     void set_cache_limits(GlyphCacheLimits limits) noexcept;
 
     // Clear glyph cache

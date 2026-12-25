@@ -72,7 +72,6 @@ public:
 
     [[nodiscard]] TerminalEngine& engine() noexcept { return engine_; }
     [[nodiscard]] platform::IWindowSurface& surface() noexcept { return *surface_; }
-    [[nodiscard]] platform::IEventLoop& event_loop() noexcept { return *loop_; }
     [[nodiscard]] const render::FontEngine& font_engine() const noexcept { return font_engine_; }
     // Registers a fallback path only; FreeType opens the face on first miss.
     void add_fallback_font(std::string_view path, std::string_view postscript_name = {}) {
@@ -96,17 +95,7 @@ public:
     [[nodiscard]] double current_font_size() const noexcept { return current_font_size_; }
     void write_pty(std::string_view data);
 
-    // foot's commit/frame-callback pacing: disabled only for A/B measurement.
-    void set_frame_coalescing(bool enabled) noexcept { coalesce_frames_ = enabled; }
-    [[nodiscard]] bool frame_coalescing() const noexcept { return coalesce_frames_; }
-    // Whole-region scrolls move pixels with memmove instead of re-rasterizing.
-    void set_scroll_optimization(bool enabled) noexcept { renderer_.set_scroll_optimization(enabled); }
-    void set_glyph_batching(bool enabled) noexcept { renderer_.set_glyph_batching(enabled); }
     [[nodiscard]] const render::CpuRenderer::RenderStats& render_stats() const noexcept { return renderer_.stats(); }
-    // Fires once per submitted frame; used by probes to time commit latency.
-    void set_present_observer(std::function<void()> cb) { present_observer_ = std::move(cb); }
-    // Cmd+click on an OSC 8 link opens it; tests can inject a handler.
-    void set_url_open_handler(std::function<void(std::string_view)> cb) { url_open_handler_ = std::move(cb); }
     // Invoked once when this window closes or its child PTY exits (unless hold_on_exit is set).
     void set_exit_callback(std::function<void()> cb) { exit_cb_ = std::move(cb); }
     // Transient bottom overlay pill rendered purely on the CPU.
@@ -158,8 +147,6 @@ private:
     bool coalesce_frames_{true};
     bool coalesce_pending_{false};
     std::chrono::steady_clock::time_point last_immediate_commit_{};
-    std::function<void()> present_observer_;
-    std::function<void(std::string_view)> url_open_handler_;
     std::function<void()> exit_cb_;
 };
 

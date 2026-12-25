@@ -162,9 +162,7 @@ void CocoaLayerSurface::present(const util::PixmanRegion& damage) {
         view.layer.contents = (id)surface;
         view.layer.contentsScale = scale_;
         [CATransaction commit];
-        if (present_flush_) [CATransaction flush];
         buffers_.did_present(&damage); // Only now detach the previous surface.
-        ++presented_frames_;
         // The compositor samples this commit on the next vsync tick. Until the
         // frame clock fires, the session only updates state and coalesces.
         frame_in_flight_ = true;

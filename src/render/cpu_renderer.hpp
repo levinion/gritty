@@ -98,11 +98,9 @@ public:
     // background runs and skips blank cells. Repaint wins on sparse screens.
     enum class ScrollMode { Adaptive, AlwaysMove, Repaint };
     void set_scroll_mode(ScrollMode mode) noexcept { scroll_mode_ = mode; }
-    [[nodiscard]] ScrollMode scroll_mode() const noexcept { return scroll_mode_; }
     // Batch same-colour grayscale glyphs of a row through pixman's glyph atlas
     // (measured 118 -> 87 ns per glyph). Disabled only for A/B and pixel tests.
     void set_glyph_batching(bool enabled) noexcept { glyph_batching_ = enabled; }
-    [[nodiscard]] bool glyph_batching() const noexcept { return glyph_batching_; }
     void set_scroll_optimization(bool enabled) noexcept {
         scroll_mode_ = enabled ? ScrollMode::Adaptive : ScrollMode::Repaint;
     }

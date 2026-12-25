@@ -138,7 +138,6 @@ TEST_CASE("NSTextInputClient commits IME text, emits preedit, and handles repeat
             preedit_sel_end = sel_end;
             ++preedit_calls;
         });
-        surface->set_bracketed_paste_provider([] { return true; });
         auto* view = [[GrittyView alloc] initWithSurface:surface.get()];
         REQUIRE(view != nil);
 
@@ -210,7 +209,6 @@ TEST_CASE("Cocoa keyUp does not throw on isARepeat and IME commit preserves lite
         auto surface = std::make_unique<gritty::platform::macos::CocoaLayerSurface>(80, 25);
         std::string committed;
         surface->set_text_commit_callback([&](std::string_view text) { committed.assign(text); });
-        surface->set_bracketed_paste_provider([] { return true; });
         surface->commit_text("你好世界");
         CHECK(committed == "你好世界");
     }

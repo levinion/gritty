@@ -46,10 +46,9 @@ public:
     void feed(std::string_view data);
     void feed(const uint8_t* data, size_t length);
 
-    // Callbacks for DCS / APC / OSC handlers (e.g. Kitty graphics, tmux passthrough)
+    // Callbacks for DCS / APC handlers (e.g. Kitty graphics, tmux passthrough)
     using ApcHandler = std::function<void(std::string_view)>;
     using DcsHandler = std::function<void(std::string_view)>;
-    using OscHandler = std::function<void(int, std::string_view)>;
     using ResponseCallback = std::function<void(std::string_view)>;
     // OSC 52 clipboard writes and reads are gated by the four-state policy.
     using ClipboardHandler = std::function<void(std::string_view)>;
@@ -61,7 +60,6 @@ public:
 
     void set_apc_handler(ApcHandler handler) { apc_handler_ = std::move(handler); }
     void set_dcs_handler(DcsHandler handler) { dcs_handler_ = std::move(handler); }
-    void set_osc_handler(OscHandler handler) { osc_handler_ = std::move(handler); }
     void set_response_callback(ResponseCallback cb) { response_cb_ = std::move(cb); }
     void set_clipboard_handler(ClipboardHandler handler) { clipboard_handler_ = std::move(handler); }
     void set_clipboard_read_handler(ClipboardReadHandler handler) { clipboard_read_handler_ = std::move(handler); }
@@ -191,7 +189,6 @@ private:
     // Callbacks
     ApcHandler apc_handler_;
     DcsHandler dcs_handler_;
-    OscHandler osc_handler_;
     ResponseCallback response_cb_;
     ClipboardHandler clipboard_handler_;
     ClipboardReadHandler clipboard_read_handler_;

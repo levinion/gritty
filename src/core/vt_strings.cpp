@@ -360,8 +360,6 @@ void VtParser::handle_osc() {
     auto [ptr, ec] = std::from_chars(cmd_str.data(), cmd_str.data() + cmd_str.size(), cmd);
     if (ec != std::errc() || ptr != cmd_str.data() + cmd_str.size()) return;
 
-    if (osc_handler_) osc_handler_(cmd, payload);
-
     switch (cmd) {
         case 0:
         case 2:
@@ -540,7 +538,6 @@ void VtParser::handle_dcs() {
             inner.configured_bg_ = configured_bg_;
             inner.apc_handler_ = apc_handler_;
             inner.dcs_handler_ = dcs_handler_;
-            inner.osc_handler_ = osc_handler_;
             inner.response_cb_ = response_cb_;
             inner.clipboard_handler_ = clipboard_handler_;
             inner.clipboard_read_handler_ = clipboard_read_handler_;

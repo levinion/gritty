@@ -2,6 +2,7 @@
 #include "font_fixture.hpp"
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 #include <poll.h>
 #include <map>
@@ -993,4 +994,128 @@ TEST_CASE("TerminalSession forwards PTY BEL to surface ring_bell") {
     REQUIRE(session.start());
     for (int i = 0; i < 10 && output->bell_count == 0; ++i) loop_ptr->pump();
     CHECK(output->bell_count == 1);
+}
+
+namespace {
+class OverwriteSurface final : public platform::IWindowSurface {
+public:
+    void resize(int w, int h, double s) override {
+        width = w;
+        height = h;
+        scale_ = s;
+        for (auto& buffer : buffers) {
+            buffer.reset(pixman_image_create_bits(PIXMAN_a8r8g8b8, w, h, nullptr, 0));
+            if (buffer.valid()) {
+                std::memset(buffer.data(), 0,
+                    static_cast<size_t>(buffer.stride()) * static_cast<size_t>(h));
+            }
+        }
+        displayed = -1;
+        current = -1;
+    }
+    pixman_image_t* get_back_buffer() override { return get_back_buffer_for_frame(false, nullptr); }
+    pixman_image_t* get_back_buffer_for_frame(
+        bool full_redraw, const util::PixmanRegion* overwrite_region) override {
+        const int next = displayed == 0 ? 1 : 0;
+        auto& dst = buffers[next];
+        if (!dst.valid()) return nullptr;
+        // Mimic IOSurface/SHM baseline repair: copy the previous frame into the
+        // other buffer except where this frame promises to overwrite pixels.
+        if (!full_redraw && displayed >= 0 && buffers[displayed].valid()) {
+            const auto& src = buffers[displayed];
+            util::PixmanRegion repair;
+            repair.union_rect(0, 0, static_cast<unsigned>(width),
+                static_cast<unsigned>(height));
+            if (overwrite_region && !overwrite_region->empty())
+                repair.subtract(*overwrite_region);
+            int count = 0;
+            const auto* boxes = pixman_region32_rectangles(repair.get(), &count);
+            for (int i = 0; i < count; ++i) {
+                const auto& box = boxes[i];
+                if (box.x2 <= box.x1 || box.y2 <= box.y1) continue;
+                const size_t bytes = static_cast<size_t>(box.x2 - box.x1) * 4;
+                for (int y = box.y1; y < box.y2; ++y) {
+                    const auto* sp = reinterpret_cast<const uint8_t*>(src.data()) +
+                        static_cast<size_t>(y) * src.stride() + static_cast<size_t>(box.x1) * 4;
+                    auto* dp = reinterpret_cast<uint8_t*>(dst.data()) +
+                        static_cast<size_t>(y) * dst.stride() + static_cast<size_t>(box.x1) * 4;
+                    std::memcpy(dp, sp, bytes);
+                }
+            }
+        }
+        current = next;
+        return dst.get();
+    }
+    [[nodiscard]] bool uses_overwrite_region() const noexcept override { return true; }
+    void present(const util::PixmanRegion&) override { displayed = current; }
+    [[nodiscard]] pixman_image_t* displayed_pixels() const noexcept {
+        return displayed >= 0 ? buffers[displayed].get() : nullptr;
+    }
+    [[nodiscard]] int pixel_width() const noexcept override { return width; }
+    [[nodiscard]] int pixel_height() const noexcept override { return height; }
+    [[nodiscard]] double scale() const noexcept override { return scale_; }
+private:
+    util::PixmanImage buffers[2];
+    int width{0}, height{0};
+    int displayed{-1}, current{-1};
+    double scale_{1.0};
+};
+}
+
+TEST_CASE("Session keeps baseline rows for in-place scrolls") {
+    const auto font = session_test_font();
+    if (font.empty()) { WARN("No test font found"); return; }
+    auto surface = std::make_unique<OverwriteSurface>();
+    auto* output = surface.get();
+    core::SessionConfig config;
+    config.font_path = font;
+    config.cols = 24;
+    config.rows = 8;
+    config.render_config.render_cursor = false;
+    config.shell = "/bin/sh";
+    config.args = {"-c", "read line"};
+    core::TerminalSession session(config, std::move(surface), std::make_unique<TestLoop>(), nullptr);
+    REQUIRE(session.start());
+
+    for (int i = 0; i < config.rows; ++i) {
+        session.engine().print_ascii_run(std::string(config.cols, static_cast<char>('A' + i)));
+        if (i + 1 < config.rows) {
+            session.engine().carriage_return();
+            session.engine().line_feed();
+        }
+    }
+    session.render_frame(false);
+
+    session.engine().set_cursor_row(0);
+    session.engine().set_cursor_col(0);
+    session.engine().print_ascii_run(std::string(config.cols, 'X'));
+    session.engine().carriage_return();
+    session.engine().line_feed();
+    session.engine().print_ascii_run(std::string(config.cols, 'Y'));
+    session.render_frame(false);
+
+    gritty::core::Cell blank;
+    session.engine().grid().scroll_down(0, config.rows - 1, 2, blank);
+    session.render_frame(false);
+
+    auto* actual = output->displayed_pixels();
+    REQUIRE(actual != nullptr);
+    util::PixmanImage expected(pixman_image_create_bits(
+        PIXMAN_a8r8g8b8, output->pixel_width(), output->pixel_height(), nullptr, 0));
+    REQUIRE(expected.valid());
+    render::FontEngine ref_fonts;
+    REQUIRE(ref_fonts.load_font(font, config.font_size, config.font_dpi));
+    render::CpuRenderer ref_renderer(ref_fonts, config.render_config);
+    ref_renderer.render(session.engine(), expected.get(), nullptr, true);
+    REQUIRE(pixman_image_get_width(actual) == pixman_image_get_width(expected.get()));
+    REQUIRE(pixman_image_get_height(actual) == pixman_image_get_height(expected.get()));
+    for (int y = 0; y < pixman_image_get_height(actual); ++y) {
+        const auto* got = reinterpret_cast<const uint8_t*>(pixman_image_get_data(actual)) +
+            static_cast<size_t>(y) * pixman_image_get_stride(actual);
+        const auto* want = reinterpret_cast<const uint8_t*>(pixman_image_get_data(expected.get())) +
+            static_cast<size_t>(y) * pixman_image_get_stride(expected.get());
+        INFO("pixel row " << y);
+        REQUIRE(std::memcmp(got, want,
+            static_cast<size_t>(pixman_image_get_width(actual)) * 4) == 0);
+    }
 }

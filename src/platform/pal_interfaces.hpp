@@ -144,7 +144,6 @@ public:
         double x{0}, y{0}, width{0}, height{0};
     };
     using CursorRectProvider = std::function<CursorRect()>;
-    using BracketedPasteProvider = std::function<bool()>;
     // True while the child has enabled mouse reporting; native titlebar drags
     // must not steal those events.
     using MouseReportingProvider = std::function<bool()>;
@@ -170,7 +169,6 @@ public:
     virtual void set_frame_ready_callback(FrameReadyCallback cb) { (void)cb; }
     virtual void set_focus_callback(FocusCallback cb) { (void)cb; }
     virtual void set_cursor_rect_provider(CursorRectProvider cb) { (void)cb; }
-    virtual void set_bracketed_paste_provider(BracketedPasteProvider cb) { (void)cb; }
     virtual void set_mouse_reporting_provider(MouseReportingProvider cb) { (void)cb; }
     // Open a hyperlink (OSC 8) in the platform's default handler.
     virtual void open_url(std::string_view url) { (void)url; }
@@ -205,10 +203,6 @@ public:
     virtual void add_fd(int fd, uint32_t events, FdCallback cb) = 0;
     virtual void remove_fd(int fd) = 0;
     // One-shot timers keyed by (owner, TimerId); a non-positive delay or empty callback cancels.
-    virtual void add_timer(TimerId id, int delay_ms, std::function<void()> callback) {
-        set_timer(id, delay_ms, std::move(callback));
-    }
-    virtual void cancel_timer(TimerId id) { set_timer(id, 0, {}); }
     virtual void set_timer(TimerId id, int delay_ms, std::function<void()> callback) {
         (void)id;
         set_timer(delay_ms, std::move(callback));

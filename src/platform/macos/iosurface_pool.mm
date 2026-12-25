@@ -14,7 +14,7 @@
 namespace gritty::platform::macos {
 namespace {
 struct Statistics {
-    std::atomic_size_t bytes{0}, peak{0}, frames{0};
+    std::atomic_size_t bytes{0}, frames{0};
 };
 
 IOSurfaceRef create_surface(int width, int height) {
@@ -56,11 +56,8 @@ struct Storage {
     bool locked{false};
     Storage(IOSurfaceRef value, std::shared_ptr<Statistics> stats)
         : surface(value), statistics(std::move(stats)), bytes(IOSurfaceGetAllocSize(value)) {
-        const auto live = statistics->bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        statistics->bytes.fetch_add(bytes, std::memory_order_relaxed);
         statistics->frames.fetch_add(1, std::memory_order_relaxed);
-        auto peak = statistics->peak.load(std::memory_order_relaxed);
-        while (live > peak && !statistics->peak.compare_exchange_weak(
-            peak, live, std::memory_order_relaxed, std::memory_order_relaxed)) {}
     }
     bool lock() {
         if (locked) return true;
@@ -291,7 +288,6 @@ void IOSurfaceFramePool::detach_displayed() {
 void IOSurfaceFramePool::release_spare_buffers() { impl_->prune(true); }
 size_t IOSurfaceFramePool::allocation_count() const noexcept { return impl_->allocations; }
 size_t IOSurfaceFramePool::live_bytes() const noexcept { return impl_->statistics->bytes.load(std::memory_order_relaxed); }
-size_t IOSurfaceFramePool::peak_bytes() const noexcept { return impl_->statistics->peak.load(std::memory_order_relaxed); }
 size_t IOSurfaceFramePool::live_frames() const noexcept { return impl_->statistics->frames.load(std::memory_order_relaxed); }
 size_t IOSurfaceFramePool::blocked_acquisitions() const noexcept { return impl_->blocked; }
 size_t IOSurfaceFramePool::copied_bytes() const noexcept { return impl_->copied; }

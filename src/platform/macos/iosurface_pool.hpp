@@ -37,7 +37,6 @@ public:
     [[nodiscard]] const util::PixmanImage& image() const noexcept;
     [[nodiscard]] size_t allocation_count() const noexcept;
     [[nodiscard]] size_t live_bytes() const noexcept;
-    [[nodiscard]] size_t peak_bytes() const noexcept; // Includes retained resize geometry.
     [[nodiscard]] size_t live_frames() const noexcept;
     [[nodiscard]] size_t blocked_acquisitions() const noexcept;
     [[nodiscard]] size_t copied_bytes() const noexcept; // Old-damage baseline repair, not new drawing.

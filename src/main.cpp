@@ -54,16 +54,13 @@ using PlatformZoomAction = PlatformSurface::ZoomAction;
 std::string find_default_config() {
     std::error_code ec;
     const char* xdg = std::getenv("XDG_CONFIG_HOME");
-    if (xdg && *xdg) {
-        const std::string dir = std::string(xdg) + "/gritty/";
-        for (const char* name : {"config.toml", "gritty.ini", "config.ini"}) {
-            const std::string p = dir + name;
-            if (std::filesystem::exists(p, ec) && !ec) return p;
-        }
-    }
     const char* home = std::getenv("HOME");
-    if (home && *home) {
-        const std::string dir = std::string(home) + "/.config/gritty/";
+    const std::string dirs[] = {
+        xdg && *xdg ? std::string(xdg) + "/gritty/" : std::string{},
+        home && *home ? std::string(home) + "/.config/gritty/" : std::string{},
+    };
+    for (const auto& dir : dirs) {
+        if (dir.empty()) continue;
         for (const char* name : {"config.toml", "gritty.ini", "config.ini"}) {
             const std::string p = dir + name;
             if (std::filesystem::exists(p, ec) && !ec) return p;
